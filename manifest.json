@@ -3,12 +3,19 @@
   "name": "VK Multi Audio Upload",
   "version": "2.1",
   "description": "Мультизагрузка музыки во ВКонтакте + авто-плейлист + поиск дубликатов + скачивание плейлистов",
-  "permissions": ["downloads", "storage", "scripting"],
+  "permissions": ["downloads", "storage", "scripting", "debugger", "alarms"],
   "host_permissions": [
+    "http://127.0.0.1:8765/*",
+    "https://vk.ru/*",
+    "https://vk.com/*",
     "https://soundcloud.com/*",
     "https://*.soundcloud.com/*",
     "https://snd.sc/*",
     "https://*.sndcdn.com/*",
+    "https://api.deezer.com/*",
+    "https://link.deezer.com/*",
+    "https://deezer.com/*",
+    "https://www.deezer.com/*",
     "https://*.genius.com/*",
     "https://*.userapi.com/*",
     "https://*.vkuserphoto.ru/*"
@@ -20,6 +27,12 @@
     "service_worker": "background.js"
   },
   "content_scripts": [
+    {
+      "matches": ["https://vk.com/audios*", "https://vk.ru/audios*", "https://vk.com/music/catalog/*", "https://vk.ru/music/catalog/*", "https://vk.com/music/playlist/*", "https://vk.ru/music/playlist/*"],
+      "js": ["bulk_dom_observers.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
     {
       "matches": ["https://vk.com/*", "https://vk.ru/*"],
       "js": ["injector_early.js"],

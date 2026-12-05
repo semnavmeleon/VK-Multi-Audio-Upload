@@ -1,5 +1,7 @@
 // Service worker — handles chrome.downloads calls for playlist download feature,
-// and resolving SoundCloud links to direct, downloadable audio URLs.
+// and resolving SoundCloud and Deezer links to downloadable audio URLs.
+
+importScripts('worker-api.js');
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'VKD_DOWNLOAD') {
@@ -39,6 +41,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     resolveSoundCloud(msg.url)
       .then(result => sendResponse(result))
       .catch(err => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (msg.type === 'VKD_DEEZER_RESOLVE') {
+    resolveDeezer(msg.url)
+      .then(sendResponse)
+      .catch(err => sendResponse({ ok: false, error: err.message }));
     return true;
   }
 
@@ -87,6 +96,108 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return false;
 });
 
+chrome.runtime.onConnect.addListener(port => {
+  if (port.name !== 'vmu-bulk-dom') return;
+  const parent = port.sender?.tab;
+  const page = new URL(port.sender?.url || 'about:blank');
+  if (parent?.id == null || !/^https:\/\/(?:vk\.ru|vk\.com)$/.test(page.origin)) {
+    port.disconnect();
+    return;
+  }
+
+  let worker;
+  let tabId;
+  let started = false;
+  let closed = false;
+  let debuggerAttached = false;
+  const close = () => {
+    closed = true;
+    try { worker?.disconnect(); } catch {}
+    if (tabId != null) {
+      void chrome.tabs.remove(tabId).catch(() => {});
+      tabId = null;
+    }
+  };
+  function done(result) {
+    if (closed) return;
+    try { port.postMessage({ type: 'done', ...result }); } catch {}
+    close();
+  }
+  port.onDisconnect.addListener(close);
+  port.onMessage.addListener(async job => {
+    if (started || closed) return;
+    started = true;
+    const owner = String(job.ownerId || '');
+    const pageOwner = page.pathname.match(/^\/audios(-?\d+)\/?$/)?.[1];
+    if (!/^-?\d+$/.test(owner) || (pageOwner ? owner !== pageOwner : !/^\/audios?\/?$/.test(page.pathname))) {
+      done({ ok: false, error: 'Откройте музыку нужного сообщества.' });
+      return;
+    }
+    const paths = {
+      library: '/audios' + owner,
+      catalog: /^(?:[\w~+=-]|%[\da-f]{2}){1,500}$/i.test(job.sectionId || '') ? '/music/catalog/' + job.sectionId : '/audios' + owner,
+      playlist: /^\d+$/.test(String(job.playlistId)) ? '/music/playlist/' + owner + '_' + job.playlistId : '',
+    };
+    if (!Object.hasOwn(paths, job.kind) || !paths[job.kind]) {
+      done({ ok: false, error: 'Не удалось определить страницу для чтения.' });
+      return;
+    }
+    const accessHash = job.kind === 'playlist' && /^[\w-]+$/.test(job.accessHash || '') ? '_' + job.accessHash : '';
+    try {
+      const tab = await chrome.tabs.create({
+        url: page.origin + paths[job.kind] + accessHash + '#vmu-dom-scan',
+        windowId: parent.windowId,
+        active: job.kind === 'library' && job.activate === true,
+        openerTabId: parent.id,
+      });
+      tabId = tab.id;
+      if (closed) { close(); return; }
+      if (tabId == null) throw new Error('Не открылась фоновая вкладка ВК.');
+      await chrome.tabs.update(tabId, { autoDiscardable: false });
+      if (closed) return;
+      // The reader waits for the playlist DOM itself. A slow CDN resource
+      // should not block it after the content script is already listening.
+      await sendMessageWithRetry(tabId, { type: 'VMU_BULK_DOM_READY' }, 40000);
+      if (closed) return;
+      // Emulate focus inside the renderer without selecting the tab in Chrome.
+      const target = { tabId };
+      try {
+        await chrome.debugger.attach(target, '1.3');
+        debuggerAttached = true;
+        if (!closed) await chrome.debugger.sendCommand(target, 'Emulation.setFocusEmulationEnabled', { enabled: true });
+      } catch {
+        // DOM scrolling and the page-world tail observer still work without debugger access.
+      }
+      if (closed) return;
+      worker = chrome.tabs.connect(tabId, { name: 'vmu-bulk-dom-worker' });
+      worker.onMessage.addListener(message => {
+        if (closed) return;
+        if (message.type === 'progress') port.postMessage(message);
+        if (message.type === 'done') done(message);
+        if (message.type === 'wake-scroll' && job.kind === 'library') {
+          void (async () => {
+            if (debuggerAttached) {
+              try {
+                const wheel = deltaY => chrome.debugger.sendCommand(target, 'Input.dispatchMouseEvent', {
+                  type: 'mouseWheel', x: message.x, y: message.y, deltaX: 0, deltaY,
+                });
+                await wheel(-1000);
+                await new Promise(resolve => setTimeout(resolve, 650));
+                if (!closed) await wheel(1800);
+              } catch {}
+            }
+            if (!closed) worker.postMessage({ type: 'scroll-ready', id: message.id });
+          })().catch(() => {});
+        }
+      });
+      worker.onDisconnect.addListener(() => done({ ok: false, error: 'Фоновая вкладка закрылась до получения результата.' }));
+      worker.postMessage({ kind: job.kind, ownerId: owner, playlistId: job.playlistId, expected: job.expected });
+    } catch (error) {
+      done({ ok: false, error: error.message });
+    }
+  });
+});
+
 // One broker connection per background VK tab. The catalog tab runs its own queue.
 const puerritoWorkers = new Map();
 chrome.runtime.onConnect.addListener(coordinator => {
@@ -99,10 +210,18 @@ chrome.runtime.onConnect.addListener(coordinator => {
   }
 
   let tabId;
+  let workerWindowId;
   let worker;
   let started = false;
   let finished = false;
   const releaseTab = () => {
+    if (workerWindowId != null) {
+      const windowId = workerWindowId;
+      workerWindowId = null;
+      void chrome.windows.remove(windowId).catch(() => {});
+      tabId = null;
+      return;
+    }
     if (tabId == null) return;
     const id = tabId;
     tabId = null;
@@ -147,11 +266,12 @@ chrome.runtime.onConnect.addListener(coordinator => {
     workers.add(coordinator);
     puerritoWorkers.set(parent.id, workers);
     try {
-      const tab = await chrome.tabs.create({
-        windowId: parent.windowId, active: false, url: coordinator.sender.url,
-      });
-      tabId = tab.id;
+      const workerWindow = await createMinimizedWorkerWindow(coordinator.sender.url, parent.windowId);
+      workerWindowId = workerWindow.windowId;
+      tabId = workerWindow.tabId;
       if (finished) { releaseTab(); return; }
+      await chrome.tabs.update(tabId, { autoDiscardable: false });
+      if (finished) return;
       await waitForTabComplete(tabId, 20000);
       if (finished) return;
       await sendMessageWithRetry(tabId, { type: 'VMU_PUERRITO_READY' }, 10000);
@@ -352,6 +472,82 @@ async function resolveSoundCloud(rawUrl) {
   return { ok: true, tracks, failedCount: failed.length };
 }
 
+// ─── Deezer previews ──────────────────────────────────────────────────────
+const DEEZER_API = 'https://api.deezer.com';
+
+async function resolveDeezer(rawUrl) {
+  let url = URL.parse(rawUrl);
+  if (!url || !['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.port) {
+    throw new Error('Вставьте ссылку на трек, альбом или плейлист Deezer');
+  }
+  if (url.hostname === 'link.deezer.com' && /^\/s\/[a-z\d]+\/?$/i.test(url.pathname)) {
+    const response = await fetch(`https://link.deezer.com${url.pathname}`, {
+      credentials: 'omit',
+      signal: AbortSignal.timeout(10000),
+    });
+    response.body?.cancel().catch(() => {});
+    url = URL.parse(response.url);
+  }
+  const validHost = url && ['https:', 'http:'].includes(url.protocol)
+    && ['deezer.com', 'www.deezer.com'].includes(url.hostname) && !url.port;
+  const match = validHost && url.pathname.match(/^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(track|album|playlist)\/(\d+)\/?$/i);
+  if (!match) throw new Error('Не удалось распознать ссылку на трек, альбом или плейлист Deezer');
+
+  const [, rawKind, id] = match;
+  const kind = rawKind.toLowerCase();
+  const path = `/${kind}/${id}`;
+  const item = await fetchDeezerJson(DEEZER_API + path);
+  const isTrack = kind === 'track';
+  const rawTracks = isTrack ? [item] : [];
+  if (!isTrack) {
+    const tracksPath = path + '/tracks';
+    const visited = new Set();
+    let pageUrl = new URL(DEEZER_API + tracksPath + '?limit=100');
+    while (pageUrl) {
+      if (pageUrl.origin !== DEEZER_API || pageUrl.pathname !== tracksPath
+        || pageUrl.username || pageUrl.password || visited.has(pageUrl.href)) {
+        throw new Error('Deezer вернул некорректную ссылку на следующую страницу');
+      }
+      visited.add(pageUrl.href);
+      const page = await fetchDeezerJson(pageUrl);
+      if (!Array.isArray(page.data)) throw new Error('Deezer не вернул список треков');
+      rawTracks.push(...page.data);
+      pageUrl = page.next ? new URL(page.next, DEEZER_API) : null;
+    }
+  }
+
+  const width = Math.max(2, String(rawTracks.length).length);
+  const tracks = rawTracks.flatMap((track, index) => {
+    const preview = track?.preview && URL.parse(track.preview);
+    if (!preview || preview.protocol !== 'https:' || !preview.hostname.endsWith('.dzcdn.net')
+      || preview.port || preview.username || preview.password) return [];
+    const artist = track.artist?.name || 'Unknown';
+    const title = track.title || 'Untitled';
+    const number = isTrack ? '' : `${String(index + 1).padStart(width, '0')}. `;
+    const name = scSanitize(`${artist} - ${title}`.replace(/[\x00-\x1f]/g, ' '));
+    return [{ artist, title, filename: `${number}${name} (preview).mp3`, url: preview.href }];
+  });
+  if (!rawTracks.length) throw new Error('В Deezer нет треков по этой ссылке');
+  if (!tracks.length) throw new Error('Для этих треков Deezer не предоставил превью');
+
+  const label = kind === 'album' ? 'Альбом' : 'Плейлист';
+  const title = scSanitize((item.title || label).replace(/[\x00-\x1f]/g, ' ')).slice(0, 100);
+  const folder = isTrack ? 'Deezer' : `Deezer/${label} - ${title} (${id})`;
+  return { ok: true, tracks, folder, failedCount: rawTracks.length - tracks.length };
+}
+
+async function fetchDeezerJson(url) {
+  const response = await fetch(url, {
+    credentials: 'omit',
+    redirect: 'error',
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) throw new Error(`Deezer вернул ошибку HTTP ${response.status}`);
+  const data = await response.json();
+  if (data.error) throw new Error(`Deezer: ${data.error.message || 'объект недоступен'}`);
+  return data;
+}
+
 // ─── Genius (playlist "sort as Genius tracklist" source) ────────────────────
 // Genius's own site talks to its unofficial genius.com/api/* endpoints
 // (distinct from the documented, API-key-gated api.genius.com) — same calls
@@ -387,13 +583,22 @@ function waitForTabComplete(tabId, timeoutMs = 15000) {
   });
 }
 
-// Opens `url` in a minimized, unfocused window, waits for it to finish
-// loading, then runs `func(...args)` inside that page and closes the window
-// either way. `func` runs in an isolated world with no closure over this
-// file's scope (chrome.scripting.executeScript constraint) — it must be
-// self-contained and resolve to {ok:true, data} or {ok:false, error} itself,
-// since a thrown error inside it isn't distinguishable from other
-// executeScript rejection shapes.
+// Navigate only after the blank worker window has been minimized. Do not
+// focus the source window for each job: that interrupts the user's work.
+async function createMinimizedWorkerWindow(url, originalWindowId) {
+  const win = await chrome.windows.create({ url: 'about:blank', focused: false, state: 'minimized', type: 'popup' });
+  await chrome.windows.update(win.id, { state: 'minimized', focused: false }).catch(() => {});
+  try {
+    if (win.tabs?.[0]?.id == null) throw new Error('Не удалось создать фоновую вкладку');
+    await chrome.tabs.update(win.tabs[0].id, { url });
+  } catch (error) {
+    await chrome.windows.remove(win.id).catch(() => {});
+    throw error;
+  }
+  return { windowId: win.id, tabId: win.tabs?.[0]?.id };
+}
+
+// Runs a self-contained function in Genius and closes its window afterwards.
 async function runInGeniusPage(url, func, args = [], originalWindowId) {
   const win = await chrome.windows.create({ url, focused: false, state: 'minimized', type: 'popup' });
   // 'minimized' at creation time is unreliable on some platforms — reassert it.
@@ -621,3 +826,33 @@ async function readPuerritoCdnCover(url, source) {
   }
   return fetchImageAsDataUrl(image.href, true);
 }
+// File chunks stay in extension messaging. The VK page never opens the worker port.
+chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if (message?.type !== 'VMU_WORKER_FILE_CHUNK' || sender.id !== chrome.runtime.id || !sender.tab
+    || !/^https:\/\/vk\.(?:ru|com)\/(?:audio(?:s(?:-?\d+)?|Default)?|music)(?:[\/?#]|$)/.test(sender.url || '')) return;
+  const { url, start, token, profile } = message;
+  if (!/^\/extension\/files\/[0-9a-f]{32}\/\d{1,3}$/.test(url)
+    || !Number.isSafeInteger(start) || start < 0 || start >= 200 * 1024 * 1024
+    || !/^[a-zA-Z0-9_-]{32,128}$/.test(token) || !/^[a-zA-Z0-9_-]{1,64}$/.test(profile)) {
+    reply({ ok: false, error: 'invalid_file_request' });
+    return;
+  }
+  (async () => {
+    const response = await fetch('http://127.0.0.1:8765' + url, {
+      headers: { Authorization: 'Bearer ' + token, 'X-VMU-Profile': profile,
+        Range: `bytes=${start}-${start + 512 * 1024 - 1}` },
+      redirect: 'error', signal: AbortSignal.timeout(10000),
+    });
+    const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get('Content-Range') || '');
+    if (response.status !== 206 || !range || Number(range[1]) !== start) throw new Error('HTTP ' + response.status);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (!bytes.length || bytes.length > 512 * 1024 || start + bytes.length !== Number(range[2]) + 1) {
+      throw new Error('invalid_chunk');
+    }
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    reply({ ok: true, base64: btoa(binary), total: Number(range[3]) });
+  })().catch(error => reply({ ok: false, error: error.message || String(error) }));
+  return true;
+});
+

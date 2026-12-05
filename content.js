@@ -140,22 +140,11 @@
   const uploadDoneCallbacks = new Map();   // fileName -> (data) => void
   const uploadingItemsByName = new Map();  // fileName -> queue item
   let nativeUploadTracker = null;
-  // autoPlaylistClaimed: synchronous "am I the one tracking THIS upload
-  // call towards auto-playlist" claim, set/checked with no `await` in
-  // between (see handoffFilesNatively) so two near-simultaneous calls for
-  // what's really one drop/paste never both decide to track it. Released as
-  // soon as the batch is either dropped or handed to the queue below — NOT
-  // held for the whole runAutoPlaylist run, or a second, genuinely separate
-  // upload (e.g. the user clicking "Повторить" on a track that failed while
-  // the first batch's dup-check/track-search was still in flight) would see
-  // it still held and silently never get processed at all.
-  let autoPlaylistClaimed = false;
-  // autoPlaylistRunning / autoPlaylistQueue: actual execution serialization.
-  // A batch that finishes while runAutoPlaylist is already busy with an
-  // earlier one is queued, never dropped — drainAutoPlaylistQueue works
-  // through them one at a time.
+  let autoPlaylistWaiting = 0;
   let autoPlaylistRunning = false;
-  let autoPlaylistQueue = [];
+  const autoPlaylistQueue = [];
+  let autoPlaylistRefreshPending = false;
+  let autoPlaylistRefreshTimer;
   let isPaused = false;
   let itemIdCounter = 0;
 
@@ -278,6 +267,50 @@
   // Manual call (the button) shows toasts; a silent call is the background
   // refresh below — progress only goes to the status line in the settings.
   const PREVIEW_INDEX_LOCK_KEY = 'vmu_preview_swap_index_lock_v1';
+  function parsePreviewPlaylistExclusion(value) {
+    if (/^\d+$/.test(value)) {
+      const id = Number(value);
+      return Number.isSafeInteger(id) && id > 0 ? { id, ownerId: null } : null;
+    }
+
+    let url;
+    try {
+      url = new URL(/^https?:\/\//i.test(value) ? value : 'https://' + value);
+    } catch {
+      return null;
+    }
+    if (!/^https?:$/.test(url.protocol) || !/^(?:(?:www|m)\.)?vk\.(?:ru|com)$/.test(url.hostname)
+        || url.username || url.password) return null;
+
+    const path = url.pathname;
+    const popup = url.searchParams.get('z') || '';
+    let info = null;
+    if (/^\/(?:music\/)?playlist\/-?\d+_\d+(?:_[a-z\d_]+)?\/?$/i.test(path)) {
+      info = getPlaylistInfoFromUrl(path);
+    } else if (/^audio_playlist-?\d+_\d+(?:_[a-z\d_]+)?(?:\/|$)/i.test(popup)) {
+      info = getPlaylistInfoFromUrl(popup);
+    } else if (/^-?\d+$/.test(url.searchParams.get('owner_id') || '')
+        && /^\d+$/.test(url.searchParams.get('playlist_id') || '')) {
+      info = getPlaylistInfoFromUrl(url.search);
+    }
+    if (!info) return null;
+    const id = Number(info.playlistId);
+    const ownerId = Number(info.ownerId);
+    return Number.isSafeInteger(id) && id > 0 && Number.isSafeInteger(ownerId) && ownerId !== 0
+      ? { id, ownerId } : null;
+  }
+
+  function previewPlaylistExclusionTokens(value) {
+    return value.split(/[\s,;]+/).filter(Boolean);
+  }
+
+  function previewPlaylistExclusionIds(value, ownerId) {
+    return [...new Set(previewPlaylistExclusionTokens(value)
+      .map(parsePreviewPlaylistExclusion)
+      .filter(entry => entry && (entry.ownerId === null || entry.ownerId === Number(ownerId)))
+      .map(entry => entry.id))];
+  }
+
   function setPreviewIndexStatus(text) {
     const statusEl = document.getElementById('vmu-previewswap-status');
     if (!statusEl) return;
@@ -300,8 +333,7 @@
       if (silent && Date.now() - lock < 3 * 60 * 1000) return;
       localStorage.setItem(PREVIEW_INDEX_LOCK_KEY, String(Date.now()));
     } catch {}
-    const excludePlaylistIds = (settings.previewSwapExcludePlaylists || '')
-      .split(/[\s,]+/).map(s => s.trim()).filter(s => /^\d+$/.test(s)).map(Number);
+    const excludePlaylistIds = previewPlaylistExclusionIds(settings.previewSwapExcludePlaylists || '', ownerId);
     previewIndexBuilding = true;
     if (silent) setPreviewIndexStatus('Обновляется в фоне…');
     else showProgressToast('Строим индекс треков сообщества…', { kind: 'progress', id: 'vmu-previewswap-toast' });
@@ -324,6 +356,11 @@
           showProgressToast('Не удалось построить индекс: ' + translateError(e.data.error || ''), { kind: 'error', id: 'vmu-previewswap-toast' });
         }
         setPreviewIndexStatus(previewIndexStatusText());
+        const nextOwner = (settings.previewSwapOwnerId || '').trim();
+        const nextIds = previewPlaylistExclusionIds(settings.previewSwapExcludePlaylists || '', nextOwner);
+        if (nextOwner !== ownerId || nextIds.join(',') !== excludePlaylistIds.join(',')) {
+          autoRefreshPreviewIndex('settings');
+        }
       }
     };
     window.addEventListener('message', onMsg);
@@ -1431,42 +1468,9 @@
     }
 
     el.textContent = parts.join('\n');
-    positionCheckPanel();
   }
   applyLayoutCustomizations();
   ensureAudioFxUI();
-
-  // Keeps the check-mode result panel clear of VK's content column. The
-  // column can be shifted horizontally via the "Смещение контента" slider
-  // above; when that eats into the panel's usual right-side spot, flip the
-  // panel to the left edge instead of letting it overlap the content.
-  // Also clears the top nav bar AND the in-flow "now playing" block — the
-  // latter (data-testid="AudioPage_PlayerBlock") isn't fixed/sticky, but it
-  // sits at a fixed-looking vertical band right under the nav bar and can
-  // reach further right on narrower viewports than the fixed top:76px
-  // assumed, colliding with a right-anchored panel there.
-  function positionCheckPanel() {
-    const panel = document.getElementById('vmu-check-panel');
-    if (!panel) return;
-    if (panel.dataset.vmuUserMoved) return;
-    const margin = 24;
-    const topBar = document.querySelector('[class*="vkuiFixedLayout"]');
-    const playerBlock = document.querySelector('[data-testid="AudioPage_PlayerBlock"]');
-    const topBarBottom = topBar ? topBar.getBoundingClientRect().bottom : 48;
-    const playerBottom = playerBlock ? playerBlock.getBoundingClientRect().bottom : 0;
-    const top = Math.max(48, topBarBottom, playerBottom) + margin;
-    panel.style.top = top + 'px';
-    panel.style.maxHeight = `calc(100vh - ${top + margin}px)`;
-
-    const layout = document.querySelector('[class*="LayoutWrapper__body"]');
-    const rect = layout ? layout.getBoundingClientRect() : null;
-    const vw = window.innerWidth;
-    const rightGap = rect ? vw - rect.right : vw;
-    const leftGap = rect ? rect.left : 0;
-    const needsFlip = rightGap < panel.offsetWidth + margin && leftGap > rightGap;
-    panel.classList.toggle('vmu-check-panel-left', needsFlip);
-    panel.style.left = needsFlip ? margin + 'px' : '';
-  }
 
   // ─── audio FX: live limiter + 10-band EQ on the currently playing track ────
   // Lives as its own floating panel (not the upload-dialog settings panel)
@@ -1995,40 +1999,6 @@
     });
   }
 
-  // VK renders the whole player toolbar (transport, EQ anchor, share...) twice
-  // — once in-flow (scrolls away) and once as the fixed/pinned copy that
-  // takes over once the page scrolls a bit past it, same duplication
-  // documented above for AudioPage_PlayerBlock. Only one copy is ever
-  // actually on screen at a time, so pick whichever of our injected buttons
-  // currently has a real, in-viewport position to anchor the dropdown to.
-  function getVisibleAudioFxBtn() {
-    const btns = document.querySelectorAll('.vmu-audiofx-btn');
-    for (const b of btns) {
-      const r = b.getBoundingClientRect();
-      if (r.width > 0 && r.top >= 0 && r.top < window.innerHeight) return b;
-    }
-    return btns[0] || null;
-  }
-
-  function positionAudioFxUI() {
-    const panel = document.getElementById('vmu-audiofx-panel');
-    // Panel-state checks first: getVisibleAudioFxBtn() reads button rects
-    // (forced reflow), and this runs on every throttled page mutation even
-    // while the panel is closed — which is nearly always.
-    if (!panel || !panel.classList.contains('vmu-audiofx-panel-open')) return;
-    if (panel.dataset.vmuUserMoved) return;
-    const btn = getVisibleAudioFxBtn();
-    if (!btn) return;
-    const margin = 12;
-    const r = btn.getBoundingClientRect();
-    // Anchor under the button's own live position rather than guessing from
-    // AudioPage_PlayerBlock — the button lives inline in VK's toolbar (see
-    // injectAudioFxIntoPlayerBar), so its rect is the source of truth.
-    const right = Math.max(margin, window.innerWidth - r.right);
-    panel.style.top = (r.bottom + 8) + 'px';
-    panel.style.right = right + 'px';
-  }
-
   // Set by attachAudioFxHandlers (its closure owns renderPresetList/the filter
   // state the browser needs); toggleAudioFxPanel below lives outside that
   // closure. var, not let: attachAudioFxHandlers can run (and assign this)
@@ -2040,7 +2010,6 @@
     const panel = document.getElementById('vmu-audiofx-panel');
     if (!panel) return;
     const open = panel.classList.toggle('vmu-audiofx-panel-open');
-    positionAudioFxUI();
     if (open) startMeterLoop(); else stopMeterLoop();
     // The preset browser is its own floating window now (see attachAudioFxHandlers)
     // with document/window-level listeners of its own — closing the whole panel out
@@ -2575,9 +2544,7 @@
       attachAudioFxHandlers();
       makePanelDraggable(document.getElementById('vmu-audiofx-panel'), document.querySelector('.vmu-audiofx-head'));
     }
-    positionAudioFxUI();
   }
-  window.addEventListener('resize', positionAudioFxUI);
 
   // ─── audio catalog header: split + pin ─────────────────────────────────────
   // VK renders the tabs/search header and whatever follows it (recently-played,
@@ -3358,7 +3325,9 @@
     if (!heading) return null;
     let node = heading;
     for (let i = 0; i < 12 && node; i++) {
-      const link = node.querySelector('[data-testid="AudioCatalogTextLinkAction"]');
+      const link = node.querySelector('[data-testid="AudioCatalogTextLinkAction"]') ||
+        [...node.querySelectorAll('a[href^="/music/catalog/"]')]
+          .find(anchor => /^Показать вс[её]$/i.test(anchor.textContent.trim()));
       if (link) return link;
       node = node.parentElement;
     }
@@ -3408,14 +3377,16 @@
       await waitForElement(CELL_SEL, 5000);
     }
 
-    await scrollUntilCountStable(() => document.querySelectorAll(CELL_SEL).length);
-
-    return [...document.querySelectorAll(CELL_SEL)]
-      .map(cell => ({
-        id: cell.getAttribute('data-id') || '',
-        title: cell.querySelector(TITLE_SEL)?.textContent?.trim() || '',
-      }))
-      .filter(p => p.id && p.title);
+    const found = new Map();
+    await scrollUntilCountStable(() => {
+      for (const cell of document.querySelectorAll(CELL_SEL)) {
+        const id = cell.getAttribute('data-id');
+        const title = cell.querySelector(TITLE_SEL)?.textContent?.trim();
+        if (id && title) found.set(id, { id, title });
+      }
+      return found.size;
+    });
+    return [...found.values()];
   }
 
   // Harvests the current page's own track list — used when this content
@@ -3436,11 +3407,12 @@
   // attribute, with its text as the fallback.
   async function revealPlaylistPageList() {
     const scope = getPlaylistPageView()?.body
-      || document.querySelector('[data-testid="MusicPlaylistPage_Tracks"], [data-testid="MusicPlaylistTracks_Items"]');
+      || document.querySelector('[data-testid="MusicPlaylistPage_Tracks"], [data-testid="MusicPlaylistTracks_Items"], [data-testid="AudioCatalog_SectionTracks"]');
     if (!scope) return false;
-    const btn = scope.querySelector('[audiolistitems-expandbutton]')
+    const btn = scope.querySelector('[audiolistitems-expandbutton], [role="button"][label="Показать все"], [role="button"][label="Показать всё"]')
       || [...scope.querySelectorAll('span, a, button, div')].find(el =>
-        el.children.length === 0 && /^показать (все|всё)$/i.test((el.textContent || '').trim()));
+        el.children.length === 0 && /^показать (все|всё)$/i.test((el.textContent || '').trim()))
+        ?.closest('button, a, [role="button"]');
     if (!btn) return false;
     btn.click();
     await sleep(900);
@@ -3448,7 +3420,7 @@
   }
 
   async function scanPlaylistTracksOnPage() {
-    await waitForElement(VMU_MODAL_ROW_SEL, 8000); // null on timeout = legitimately empty playlist
+    await waitForElement(VMU_MODAL_ROW_SEL, 8000);
     await revealPlaylistPageList();
     const view = getPlaylistPageView();
     const items = await expandPlaylistModal(null, null, view?.body || view?.scope || document.body);
@@ -3496,13 +3468,21 @@
     const map = {
       btn_create_playlist_not_found: 'Кнопка "Создать плейлист" не найдена. Перейдите на страницу своей музыки (/audios) и попробуйте снова.',
       dialog_not_opened: 'Диалог плейлиста не открылся.',
+      playlist_editor_busy: 'Закройте открытый редактор плейлиста и повторите операцию.',
+      playlist_editor_changed: 'ВК сменил редактор во время операции. Повторите операцию.',
+      playlist_title_empty: 'Название плейлиста пустое.',
+      playlist_title_not_applied: 'ВК не сохранил название в поле редактора. Плейлист не отправлен на сохранение.',
       save_btn_not_found: 'Кнопка "Сохранить" не найдена в диалоге.',
       save_playlist_timeout: 'ВК не закрыл редактор после сохранения плейлиста.',
       playlist_id_not_found: 'Не удалось получить ID созданного плейлиста.',
       edit_button_not_found: 'Не нашёл плейлист на открытой странице (нужна его кнопка «Редактировать»). Открой страницу, где плейлист виден, и повтори.',
       add_audios_btn_not_found: 'В диалоге плейлиста нет кнопки «Добавить аудиозаписи».',
       audio_item_list_not_found: 'Список «Добавить аудиозаписи» не открылся.',
-      no_matching_tracks: 'Загруженные треки не найдены в редакторе плейлиста.',
+      no_matching_tracks: 'В редакторе ВК не нашлось новых треков для добавления.',
+      extension_context_invalidated: 'Расширение было перезагружено. Обновите вкладку ВК перед следующей загрузкой.',
+      playlist_owner_changed: 'Открыта музыка другого владельца. Вернитесь на страницу, куда загружались треки.',
+      playlist_album_ambiguous: 'Найдено несколько плейлистов этого альбома. Выберите нужный плейлист вручную.',
+      playlist_album_year_conflict: 'Найден плейлист этого альбома с другим годом. Проверьте издание перед добавлением.',
     };
     return map[msg] || msg;
   }
@@ -3514,21 +3494,31 @@
   // resolves on the first matching-type message regardless of which request
   // it actually answers, silently handing one track's result to another's
   // promise. Callers that never run concurrently can omit it.
-  function pageCall(sendType, responseType, payload, timeoutMs = 15000, matchKey) {
+  function pageCall(sendType, responseType, payload, timeoutMs = 15000, matchKey, signal) {
     return new Promise((resolve, reject) => {
+      if (signal?.aborted) { reject(signal.reason); return; }
       const t = setTimeout(() => {
-        window.removeEventListener('message', handler);
+        cleanup();
         reject(new Error(`Timeout: ${responseType}`));
       }, timeoutMs);
+      function cleanup() {
+        window.removeEventListener('message', handler);
+        signal?.removeEventListener('abort', abort);
+        clearTimeout(t);
+      }
+      function abort() {
+        cleanup();
+        reject(signal.reason);
+      }
       function handler(e) {
         if (e.source !== window || e.data?.type !== responseType) return;
         if (matchKey && e.data[matchKey] !== payload[matchKey]) return;
-        window.removeEventListener('message', handler);
-        clearTimeout(t);
+        cleanup();
         const d = e.data;
         d.ok !== false ? resolve(d) : reject(new Error(d.error || responseType + ' failed'));
       }
       window.addEventListener('message', handler);
+      signal?.addEventListener('abort', abort, { once: true });
       // Collect all transferable ArrayBuffers from payload
       const transfers = [];
       if (payload) {
@@ -3536,7 +3526,8 @@
           if (v instanceof ArrayBuffer) transfers.push(v);
         }
       }
-      window.postMessage({ type: sendType, ...payload }, '*', transfers);
+      try { window.postMessage({ type: sendType, ...payload }, '*', transfers); }
+      catch (err) { cleanup(); reject(err); }
     });
   }
 
@@ -3578,7 +3569,7 @@
   // Returns however many net new tracks actually showed up — 0 if none did,
   // which callers treat as "upload didn't really go through, don't create a
   // playlist for nothing".
-  function waitForTrackCountIncrease(startCount, expected, timeoutMs, onTick, confirmedCount = () => 0) {
+  function waitForTrackCountIncrease(startCount, expected, timeoutMs, onTick, confirmedCount = () => 0, retryPending = () => false) {
     const target = typeof expected === 'function' ? expected : () => expected;
     timeoutMs = timeoutMs || Math.max(20000, target() * 8000);
     return new Promise(resolve => {
@@ -3587,7 +3578,7 @@
         const now = getPageTrackCount();
         const countIncrease = now == null || startCount == null ? 0 : now - startCount;
         const gained = Math.max(confirmedCount(), countIncrease);
-        if (gained >= target() || Date.now() >= deadline) { resolve(gained); return; }
+        if (!retryPending() && (gained >= target() || Date.now() >= deadline)) { resolve(gained); return; }
         // A batch of a dozen files buys itself a minute and a half of this
         // wait; without a visible countdown it reads as a page that simply
         // stopped doing anything.
@@ -3614,30 +3605,83 @@
   // comment) — a background call built from a title we scraped off a grid
   // cell would have no real description/no_discover to send and would risk
   // silently wiping them. Driving VK's own Save button instead means VK
-  // resends its own live form state, so existing metadata is never at risk
-  // from us. Returns false (never throws) so callers fall back to the
-  // normal duplicate-playlist prompt — including when VK's picker found no
-  // matching tracks, which is a real "nothing was added" outcome, not
-  // success.
+  // resends its own live form state. Return the number of additions and
+  // let the caller report an editor error with its original reason.
   async function addTracksToExistingPlaylist(playlist, trackNames) {
     const [ownerIdStr, playlistIdStr] = (playlist.id || '').split('_');
     const playlistId = parseInt(playlistIdStr, 10);
-    if (!ownerIdStr || !Number.isFinite(playlistId)) return false;
-    try {
-      // Generous timeout: matching tracks means scrolling the owner's own
-      // catalog list (selectTracksFromCommunityList in injected.js) until
-      // either every track is found or the whole thing is exhausted — for a
-      // large library that can take a while even though the common case
-      // (just-uploaded tracks sort newest-first) resolves in a few seconds.
-      const res = await pageCall('VK_ADD_TRACKS_TO_PLAYLIST', 'VK_ADD_TRACKS_TO_PLAYLIST_DONE', {
-        reqId: `${Date.now()}_${Math.random().toString(36).slice(2)}`,
-        ownerId: ownerIdStr, playlistId, trackNames,
-      }, 120000, 'reqId');
-      return !!res.ok && res.selectedCount > 0;
-    } catch (err) {
-      console.warn('[VK Multi Upload] addTracksToExistingPlaylist failed:', err);
-      return false;
-    }
+    if (!ownerIdStr || !Number.isFinite(playlistId)) throw new Error('playlist_id_not_found');
+    const res = await pageCall('VK_ADD_TRACKS_TO_PLAYLIST', 'VK_ADD_TRACKS_TO_PLAYLIST_DONE', {
+      reqId: `${Date.now()}_${Math.random().toString(36).slice(2)}`,
+      ownerId: ownerIdStr, playlistId, trackNames,
+    }, 120000, 'reqId');
+    return res.selectedCount;
+  }
+
+  function requireAutoPlaylistContext() {
+    if (!chrome.runtime?.id) throw new Error('extension_context_invalidated');
+  }
+
+  async function scanAutoPlaylistDuplicates(ownerId) {
+    requireAutoPlaylistContext();
+    return new Promise((resolve, reject) => {
+      try {
+        chrome.runtime.sendMessage({ type: 'VKD_SCAN_PLAYLISTS', url: `${location.origin}/audios${ownerId}` }, res => {
+          const error = chrome.runtime?.lastError?.message;
+          if (!chrome.runtime?.id || /context invalidated/i.test(error || '')) {
+            reject(new Error('extension_context_invalidated'));
+          } else if (error || !res?.ok) {
+            reject(new Error(error || res?.error || 'Не удалось получить список плейлистов'));
+          } else {
+            resolve(res.playlists || []);
+          }
+        });
+      } catch (err) {
+        reject(new Error(/context invalidated/i.test(err.message) ? 'extension_context_invalidated' : err.message));
+      }
+    });
+  }
+
+  function matchAutoPlaylist(playlists, ownerId, { title, album, year, artists }) {
+    const normalize = value => String(value || '').normalize('NFC').toLowerCase()
+      .replace(/\s*\[(?:https?:\/\/)?vk\.(?:com|ru)\/[^\]]+\]\s*$/i, '')
+      .replace(/[‐‑–—−]/g, '-').replace(/\s+/g, ' ').trim();
+    const candidates = [...new Map(playlists
+      .filter(playlist => String(playlist.id || '').match(/^(-?\d+)_(\d+)$/)?.[1] === String(ownerId))
+      .map(playlist => [playlist.id, playlist])).values()];
+    const exact = candidates.filter(playlist => normalize(playlist.title) === normalize(title.slice(0, 255)));
+    if (exact.length > 1) throw new Error('playlist_album_ambiguous');
+    if (exact.length) return exact[0];
+    if (!album || !artists.length) return null;
+
+    const albumName = normalize(album);
+    const artistNames = new Set(artists.map(normalize).filter(Boolean));
+    const possible = candidates.map(playlist => ({ playlist, ...plcParseTitle(playlist.title) })).filter(candidate =>
+      candidate.year
+        ? normalize(candidate.name) === albumName && artistNames.has(normalize(candidate.artist))
+        : [...artistNames].some(artist =>
+          [albumName + ' ' + artist, albumName + ' - ' + artist, artist + ' - ' + albumName].includes(normalize(candidate.name)))
+    );
+    const compatible = possible.filter(candidate => !year || !candidate.year || String(candidate.year) === year);
+    if (compatible.length > 1) throw new Error('playlist_album_ambiguous');
+    if (compatible.length) return compatible[0].playlist;
+    if (possible.length) throw new Error('playlist_album_year_conflict');
+    return null;
+  }
+
+  async function findAutoPlaylistMatch(ownerId, release) {
+    const mounted = plmakeMountedPlaylists();
+    const scanned = await scanAutoPlaylistDuplicates(ownerId);
+    const found = matchAutoPlaylist([...mounted, ...scanned], ownerId, release);
+    if (found) return found;
+    // The catalog may stop lazy-loading in a minimized window. Check the
+    // owner's paginated playlist list before treating that scan as final.
+    const listed = await pageCall('VKD_PLAYLIST_ORDER_LIST', 'VKD_PLAYLIST_ORDER_LIST_DONE', {
+      ownerId, reqId: crypto.randomUUID(),
+    }, 15000, 'reqId').catch(() => null);
+    return listed?.success ? matchAutoPlaylist(listed.items.map(item => ({
+      ...item, id: item.ownerId + '_' + item.id,
+    })), ownerId, release) : null;
   }
 
   // Fetches a specific playlist's REAL current tracks by opening its own
@@ -3735,8 +3779,8 @@
   // its turn once the current one finishes rather than being silently
   // dropped. `onSettled` runs once this specific batch is done, success or
   // not (reloadAfterBatchIfNeeded at the call sites needs that).
-  function enqueueAutoPlaylist(items, onSettled) {
-    autoPlaylistQueue.push({ items, onSettled });
+  function enqueueAutoPlaylist(items, onSettled, ownerId = getVkUserId()) {
+    autoPlaylistQueue.push({ items, onSettled, ownerId });
     drainAutoPlaylistQueue();
   }
 
@@ -3745,28 +3789,42 @@
     autoPlaylistRunning = true;
     try {
       while (autoPlaylistQueue.length) {
-        const { items, onSettled } = autoPlaylistQueue.shift();
+        const { items, onSettled, ownerId } = autoPlaylistQueue.shift();
         try {
-          await runAutoPlaylist(items);
+          await runAutoPlaylist(items, ownerId);
         } finally {
           onSettled?.();
         }
       }
     } finally {
       autoPlaylistRunning = false;
+      scheduleAutoPlaylistRefresh();
     }
   }
 
-  async function runAutoPlaylist(uploadedItems) {
+  function scheduleAutoPlaylistRefresh() {
+    const busy = () => autoPlaylistRunning || autoPlaylistWaiting > 0 || isProcessing ||
+      nativeUploadTracker?.preparing || nativeUploadTracker?.rows.some(row => NATIVE_UPLOAD_ACTIVE.has(row.state));
+    if (!autoPlaylistRefreshPending || busy()) return;
+    clearTimeout(autoPlaylistRefreshTimer);
+    const href = location.href;
+    autoPlaylistRefreshTimer = setTimeout(() => {
+      if (busy()) return;
+      autoPlaylistRefreshPending = false;
+      if (location.href === href) location.reload();
+    }, 1500);
+  }
+
+  async function runAutoPlaylist(uploadedItems, ownerId = getVkUserId()) {
     const done = uploadedItems.filter(i => i.status === 'done');
     if (!done.length) return;
 
-    const ownerId = getVkUserId();
     if (!ownerId) { showProgressToast('Ошибка: ID пользователя не найден', { id: 'vmu-autoplaylist', kind: 'error' }); return; }
 
     showProgressToast('Читаем метаданные…', { id: 'vmu-autoplaylist' });
 
     try {
+      requireAutoPlaylistContext();
       const tagsList = done.map(i => i.tags || {});
       const albums  = [...new Set(tagsList.map(t => t.TALB).filter(Boolean))];
       const artists = [...new Set([
@@ -3776,7 +3834,7 @@
 
       // Template: "Альбом (Год) Исполнитель"
       const album  = albums[0] || '';
-      const year   = [...new Set(tagsList.map(t => t.TYER || t.TDRC?.substring(0,4)).filter(Boolean))][0] || '';
+      const year   = tagsList.map(t => String(t.TYER || t.TDRC || '').match(/^\d{4}/)?.[0]).find(Boolean) || '';
       const artist = artists[0] || '';
       let title = album;
       if (year)   title += ' (' + year + ')';
@@ -3800,95 +3858,40 @@
         return { artist: '', title: name };
       });
 
-      // Duplicate check: ask before creating a second playlist with the same
-      // title. Checked against the owner's REAL playlist list, scraped the
-      // same way a person checking by hand would: background.js opens
-      // /audios<ownerId> in a hidden, minimized window, our own content.js
-      // auto-runs there (manifest content_scripts, no extra permission
-      // needed), clicks "Показать все" and scrolls the catalog until every
-      // playlist is mounted, then reports {id, title} pairs back — see
-      // scanAllOwnerPlaylists above and scanPlaylistsInHiddenTab in
-      // background.js. Replaced the old audio.getPlaylists API call, which
-      // had to hand-parse a token out of localStorage and finish an entire
-      // paginated fetch inside one 15s window — fragile for any account with
-      // a lot of playlists, and any failure silently proceeded as "no
-      // duplicate" with zero feedback.
-      if (settings.dupPlaylistCheck) {
+      if (settings.dupPlaylistCheck || settings.autoAddToExistingPlaylist) {
         showProgressToast('Проверяем на дубликаты…', { id: 'vmu-autoplaylist' });
-        try {
-          const scanRes = await new Promise(resolve => {
-            try {
-              chrome.runtime.sendMessage(
-                { type: 'VKD_SCAN_PLAYLISTS', url: `${location.origin}/audios${ownerId}` },
-                res => resolve(res)
-              );
-            } catch { resolve({ ok: false, error: 'extension context error' }); }
-          });
-          if (!scanRes?.ok) throw new Error(scanRes?.error || 'scan failed');
-          const norm = s => (s || '').trim().toLowerCase().replace(/\s+/g, ' ');
-          const match = (scanRes.playlists || []).find(p => norm(p.title) === norm(title));
-          if (match) {
-            // "Дозаливка" scenario: the album/playlist already exists and
-            // the user is just uploading the tracks they missed the first
-            // time — merge into it instead of asking to make a duplicate.
-            // Falls through to the usual create-duplicate prompt if this is
-            // off, or if the add itself fails for any reason.
-            if (settings.autoAddToExistingPlaylist) {
-              // Genius validation is a strict refinement in front of the
-              // blind add below: it can only narrow `namesToAdd` down to a
-              // Genius-confirmed subset, or skip the add entirely when
-              // Genius says the playlist is already complete — never widen
-              // it or invent a failure mode of its own. When Genius can't
-              // be resolved confidently (`g.ok === false`), namesToAdd stays
-              // the full batch, i.e. exactly today's behavior.
-              let namesToAdd = trackNames;
-              let skipAutoAdd = false;
-              if (settings.geniusValidateAutoAdd) {
-                showProgressToast('Сверяем с Genius…', { id: 'vmu-autoplaylist' });
-                const g = await resolveGeniusTracksToAdd(title, artists, trackNames, match);
-                if (g.ok) {
-                  if (g.trackNames.length) namesToAdd = g.trackNames;
-                  else skipAutoAdd = true;
-                }
-              }
-              if (!skipAutoAdd) {
-                showProgressToast(`Плейлист «${title.slice(0,30)}» уже есть — добавляем треки…`, { id: 'vmu-autoplaylist' });
-                const added = await addTracksToExistingPlaylist(match, namesToAdd);
-                if (added) {
-                  showProgressToast(`Добавлено в «${title.slice(0,30)}»`, { id: 'vmu-autoplaylist', kind: 'done' });
-                  // Reload so the freshly-added tracks are visible in the
-                  // playlist (VK's own DOM lags behind its API here — same
-                  // reason reloadAfterBatchIfNeeded reloads after uploads).
-                  setTimeout(() => location.reload(), 1500);
-                  return;
-                }
-                console.warn('[VK Multi Upload] auto-add to existing playlist failed, falling back to duplicate prompt');
-              }
-            }
-            const choice = await showDupPlaylistPrompt(title);
-            if (choice.dontAskAgain) {
-              settings.dupPlaylistCheck = false;
-              saveSettings();
-              const dupToggle = document.getElementById('vmu-dupcheck-toggle');
-              if (dupToggle) dupToggle.checked = false;
-              const autoAddRow = document.getElementById('vmu-autoadd-row');
-              if (autoAddRow) autoAddRow.classList.add('vmu-row-disabled');
-              const geniusValidateRow = document.getElementById('vmu-geniusvalidate-row');
-              if (geniusValidateRow) geniusValidateRow.classList.add('vmu-row-disabled');
-            }
-            if (!choice.create) {
-              showProgressToast(`Отменено: плейлист «${title.slice(0,30)}» уже есть`, { id: 'vmu-autoplaylist', kind: 'error' });
-              return;
-            }
+        const match = await findAutoPlaylistMatch(ownerId, { title, album, year, artists });
+        if (match && settings.autoAddToExistingPlaylist) {
+          let namesToAdd = trackNames;
+          if (settings.geniusValidateAutoAdd) {
+            showProgressToast('Сверяем с Genius…', { id: 'vmu-autoplaylist' });
+            const validated = await resolveGeniusTracksToAdd(title, artists, trackNames, match);
+            if (validated.ok) namesToAdd = validated.trackNames;
           }
-        } catch (err) {
-          // Non-fatal — the check is a courtesy, not a gate. If it fails
-          // (hidden tab couldn't load, scan timed out, etc.) proceed as if
-          // nothing was found, but say so — silently swallowing this used to
-          // make the whole feature look broken.
-          console.warn('[VK Multi Upload] duplicate playlist check failed, proceeding:', err);
-          showProgressToast('Не удалось проверить на дубликаты, продолжаю без проверки…', { id: 'vmu-autoplaylist', kind: 'error' });
-          await sleep(2000);
+          if (!namesToAdd.length) {
+            showProgressToast('В существующий плейлист нечего добавлять', { id: 'vmu-autoplaylist', kind: 'done' });
+            return;
+          }
+          requireAutoPlaylistContext();
+          showProgressToast('Добавляем треки в существующий плейлист…', { id: 'vmu-autoplaylist' });
+          const added = await addTracksToExistingPlaylist(match, namesToAdd);
+          if (!added) throw new Error('no_matching_tracks');
+          showProgressToast('Добавлено в «' + title.slice(0, 30) + '»: ' + added, { id: 'vmu-autoplaylist', kind: 'done' });
+          autoPlaylistRefreshPending = true;
+          return;
+        }
+        if (match) {
+          const choice = await showDupPlaylistPrompt(title);
+          if (choice.dontAskAgain) {
+            settings.dupPlaylistCheck = false;
+            saveSettings();
+            const dupToggle = document.getElementById('vmu-dupcheck-toggle');
+            if (dupToggle) dupToggle.checked = false;
+          }
+          if (!choice.create) {
+            showProgressToast('Отменено: плейлист «' + title.slice(0, 30) + '» уже есть', { id: 'vmu-autoplaylist', kind: 'error' });
+            return;
+          }
         }
       }
 
@@ -3924,26 +3927,22 @@
       // different overlapping VK_CREATE_PLAYLIST call's (see injected.js's
       // __playlistCreationQueue — they no longer actually run concurrently,
       // but this keeps pageCall() correct even if that ever changes).
+      requireAutoPlaylistContext();
       showProgressToast('Создаём плейлист…', { id: 'vmu-autoplaylist' });
-      const created = await pageCall('VK_CREATE_PLAYLIST', 'VK_PLAYLIST_CREATED', {
+      await pageCall('VK_CREATE_PLAYLIST', 'VK_PLAYLIST_CREATED', {
         reqId: `${Date.now()}_${Math.random().toString(36).slice(2)}`,
+        ownerId,
         title: title.slice(0, 255),
         description: description.slice(0, 1000),
         trackNames,
         coverBuf: coverBlob ? await coverBlob.arrayBuffer() : null,
-      }, 60000, 'reqId');
+      }, 120000, 'reqId');
 
       showProgressToast(`Плейлист «${title.slice(0,30)}» создан!`, { id: 'vmu-autoplaylist', kind: 'done' });
-      // Extra reload after playlist creation: VK caches the owner's
-      // playlist list and won't show the fresh one until a full reload,
-      // and its track ordering/counts on the newly-created playlist are
-      // often stale in the current DOM. The outer reloadAfterBatchIfNeeded
-      // fires around the same 1.5s mark — whichever setTimeout wins tears
-      // down the page, the other never runs.
-      setTimeout(() => location.reload(), 1500);
+      autoPlaylistRefreshPending = true;
     } catch (err) {
       showProgressToast(`Ошибка: ${translateError(err.message)}`, { id: 'vmu-autoplaylist', kind: 'error' });
-      console.error('[VK Multi Upload]', err);
+      if (err.message !== 'extension_context_invalidated') console.error('[VK Multi Upload]', err);
     }
   }
 
@@ -4437,9 +4436,7 @@
 
   // Draggable floating panel (same drag mechanics as the other panels —
   // makePanelDraggable) listing the source tracklist in the order it was
-  // parsed, each row flagged matched/unmatched. Left-anchored (the other
-  // floating panels default to the right) so it doesn't stack on top of
-  // the cover editor if that's also open.
+  // parsed, each row flagged matched/unmatched.
   function showParsedOrderPanel(entryResults, sourceLabel) {
     document.getElementById('vmu-parsedorder-panel')?.remove();
 
@@ -4796,15 +4793,15 @@
     panel.innerHTML = `
       <div class="vmu-bulkops-head">
         <span class="vmu-bulkops-title">Добавить с Genius</span>
-        <button type="button" class="vmu-check-close" id="vmu-geniusfind-close">${ICON_CLOSE}</button>
+        <button type="button" class="vmu-check-close" id="vmu-geniusfind-close" title="Закрыть">${ICON_CLOSE}</button>
       </div>
       <div class="vmu-bulkops-body">
         <div id="vmu-geniusfind-search">
-          <div class="vmu-pl-genius-searchrow">
-            <input type="text" id="vmu-geniusfind-q" class="vmu-pl-genius-input" placeholder="Исполнитель альбом, или ссылка genius.com/albums/...">
-            <button type="button" id="vmu-geniusfind-go" class="vmu-pick-btn">Искать</button>
-          </div>
-          <div id="vmu-geniusfind-results" class="vmu-pl-genius-results"></div>
+          <form class="vmu-pl-genius-searchrow">
+            <input type="text" id="vmu-geniusfind-q" class="vmu-pl-genius-input" aria-label="Альбом на Genius" placeholder="Исполнитель, альбом или ссылка Genius">
+            <button type="submit" id="vmu-geniusfind-go" class="vmu-pick-btn">Искать</button>
+          </form>
+          <div id="vmu-geniusfind-results" class="vmu-pl-genius-results" aria-live="polite"></div>
         </div>
         <div id="vmu-geniusfind-review" style="display:none"></div>
       </div>
@@ -4816,7 +4813,6 @@
     const searchBlock = panel.querySelector('#vmu-geniusfind-search');
     const reviewBlock = panel.querySelector('#vmu-geniusfind-review');
     const qInput = panel.querySelector('#vmu-geniusfind-q');
-    const goBtn = panel.querySelector('#vmu-geniusfind-go');
     const results = panel.querySelector('#vmu-geniusfind-results');
 
     const setStatus = text => {
@@ -4825,13 +4821,13 @@
 
     const renderAlbumResults = albums => {
       results.innerHTML = albums.map((a, i) => `
-        <div class="vmu-pl-genius-result" data-idx="${i}">
+        <button type="button" class="vmu-pl-genius-result" data-idx="${i}">
           ${a.cover ? `<img src="${escHtml(a.cover)}" alt="">` : ''}
-          <div class="vmu-pl-genius-result-info">
+          <span class="vmu-pl-genius-result-info">
             <span class="vmu-pl-genius-result-name">${escHtml(a.name)}</span>
             <span class="vmu-pl-genius-result-meta">${escHtml(a.artist)}${a.release ? ' · ' + escHtml(a.release) : ''}</span>
-          </div>
-        </div>
+          </span>
+        </button>
       `).join('');
       results.querySelectorAll('.vmu-pl-genius-result').forEach(el => {
         el.addEventListener('click', () => {
@@ -4853,8 +4849,10 @@
       if (!res?.ok) { setStatus(res?.error || 'ничего не найдено'); return; }
       renderAlbumResults(res.albums);
     };
-    goBtn.addEventListener('click', runSearch);
-    qInput.addEventListener('keydown', e => { if (e.key === 'Enter') runSearch(); });
+    qInput.form.addEventListener('submit', event => {
+      event.preventDefault();
+      runSearch();
+    });
 
     const titleInput = box.querySelector('input.ape_pl_input');
     qInput.value = parseGeniusQueryFromTitle(titleInput?.value).query;
@@ -4937,7 +4935,7 @@
           </label>
         `).join('')}
       </div>
-      <div style="display:flex;padding:8px 12px 4px">
+      <div class="vmu-plc-actions">
         <button type="button" id="vmu-geniusfind-confirm" class="vmu-pick-btn">Добавить выбранные</button>
       </div>
       ${unmatchedHtml}
@@ -6198,6 +6196,7 @@
 
   // Sections of the settings window (left rail). `id` is also the pane id.
   const SX_ICON = {
+    worker:   '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m8 6-6 6 6 6m8-12 6 6-6 6m-3-14-2 16"/></svg>',
     upload:   '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="M7 9l5-5 5 5"/><path d="M5 20h14"/></svg>',
     swap:     '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8h13"/><path d="M15 5l3 3-3 3"/><path d="M19 16H6"/><path d="M9 13l-3 3 3 3"/></svg>',
     ui:       '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M9.5 4.5v15"/></svg>',
@@ -6211,6 +6210,7 @@
     { id: 'ui',       title: 'Интерфейс',      sub: 'Колонки, панели и положение контента' },
     { id: 'download', title: 'Скачивание',     sub: 'Скачивание плейлистов' },
     { id: 'slim',     title: 'Обфускация',     sub: 'Приёмы, которые меняют звук и метаданные при загрузке' },
+    { id: 'worker',   title: 'API воркера',   sub: 'Подключение для фонового приёма команд' },
   ];
 
   // Visual state of the index status line: ok / busy / warn.
@@ -6290,8 +6290,8 @@
         ${card('Авто-плейлист', `
           ${row('Создавать плейлист после загрузки', 'Загруженные треки сразу попадут в новый плейлист', tgl('vmu-ap-toggle', settings.autoPlaylist))}
           ${row('Проверять дубликаты плейлиста', 'Спросить перед созданием, если плейлист с таким названием уже есть', tgl('vmu-dupcheck-toggle', settings.dupPlaylistCheck), { id: 'vmu-dupcheck-row', cls: `vmu-sx-sub${settings.autoPlaylist ? '' : ' vmu-row-disabled'}` })}
-          ${row('Добавлять в существующий плейлист', 'Если такой плейлист уже есть — добавить в него дозалитые треки вместо вопроса о дубликате', tgl('vmu-autoadd-toggle', settings.autoAddToExistingPlaylist), { id: 'vmu-autoadd-row', cls: `vmu-sx-sub vmu-sx-sub2${settings.autoPlaylist && settings.dupPlaylistCheck ? '' : ' vmu-row-disabled'}` })}
-          ${row('Сверять с Genius перед добавлением', 'Добавлять только недостающие по треклисту Genius. Медленнее — открывает дополнительные вкладки', tgl('vmu-geniusvalidate-toggle', settings.geniusValidateAutoAdd), { id: 'vmu-geniusvalidate-row', cls: `vmu-sx-sub vmu-sx-sub3${settings.autoPlaylist && settings.dupPlaylistCheck && settings.autoAddToExistingPlaylist ? '' : ' vmu-row-disabled'}` })}
+          ${row('Добавлять в существующий плейлист', 'Дозаливать треки в найденный плейлист того же альбома', tgl('vmu-autoadd-toggle', settings.autoAddToExistingPlaylist), { id: 'vmu-autoadd-row', cls: `vmu-sx-sub vmu-sx-sub2${settings.autoPlaylist ? '' : ' vmu-row-disabled'}` })}
+          ${row('Сверять с Genius перед добавлением', 'Добавлять только недостающие по треклисту Genius. Медленнее — открывает дополнительные вкладки', tgl('vmu-geniusvalidate-toggle', settings.geniusValidateAutoAdd), { id: 'vmu-geniusvalidate-row', cls: `vmu-sx-sub vmu-sx-sub3${settings.autoPlaylist && settings.autoAddToExistingPlaylist ? '' : ' vmu-row-disabled'}` })}
         `)}
         ${card('Обложка и метаданные', `
           ${row('Обложка плейлиста', 'Базовый JPG/PNG, лучше 1000×1000', `
@@ -6327,8 +6327,8 @@
         </div>
       `)}
       ${card('Исключения', `
-        ${row('Исключить плейлисты из подмены', 'ID плейлистов через запятую (например альтернативные или цензурные версии) — их треки не предлагаются как замена',
-          `<input type="text" id="vmu-previewswap-exclude" class="vmu-sx-input" placeholder="44, 123" value="${escHtml(settings.previewSwapExcludePlaylists || '')}">`, { stack: true })}
+        ${row('Исключить плейлисты из подмены', 'Вставь ссылки на плейлисты источника или введи их ID. Разделяй записи запятыми.',
+          `<input type="text" id="vmu-previewswap-exclude" class="vmu-sx-input" aria-label="Ссылки или ID исключённых плейлистов" placeholder="Ссылка на плейлист или ID" spellcheck="false" value="${escHtml(settings.previewSwapExcludePlaylists || '')}">`, { stack: true })}
       `)}`;
 
     const paneUi = `
@@ -6418,7 +6418,29 @@
         ${row('Текст метки', '', `<input type="text" id="vmu-slim-tag-text" class="vmu-sx-input" placeholder="@club123456" value="${settings.slimCommunityTagText ? settings.slimCommunityTagText.replace(/"/g, '&quot;') : ''}" maxlength="120">`, { stack: true })}
       `, slimTagOk)}`;
 
-    const panes = { upload: paneUpload, swap: paneSwap, ui: paneUi, download: paneDownload, slim: paneSlim };
+    const paneWorker = card('Подключение воркера', `
+      <div id="vmu-worker-settings" class="vmu-sx-worker-form">
+        ${row('<label for="vmu-worker-profile">Профиль</label>', '',
+          '<input id="vmu-worker-profile" class="vmu-sx-input" placeholder="vk1" maxlength="64" required spellcheck="false" disabled>', { stack: true })}
+        <div class="vmu-sx-row vmu-sx-row-stack vmu-sx-hidden" id="vmu-worker-key-row">
+          <span class="vmu-sx-label">Ключ API</span>
+          <div class="vmu-sx-ctl">
+            <div id="vmu-worker-key-entry" class="vmu-sx-input"></div>
+          </div>
+        </div>
+        <div class="vmu-sx-row vmu-sx-worker-footer">
+          <div class="vmu-sx-inline">
+            <button type="button" class="vmu-sx-btn" id="vmu-worker-connect" disabled>Подключить</button>
+            <button type="button" class="vmu-sx-btn" id="vmu-worker-change-key" hidden>Сменить ключ</button>
+            <button type="button" class="vmu-sx-btn" id="vmu-worker-disconnect" hidden>Отключить</button>
+          </div>
+          <div class="vmu-sx-status" data-state="busy" role="status">
+            <span class="vmu-sx-dot" aria-hidden="true"></span>
+            <span id="vmu-worker-status">Загружаем настройки…</span>
+          </div>
+        </div>
+      </div>`);
+    const panes = { upload: paneUpload, swap: paneSwap, ui: paneUi, download: paneDownload, slim: paneSlim, worker: paneWorker };
     const cur = SX_SECTIONS.find(s => s.id === tab);
 
     return `
@@ -6455,7 +6477,129 @@
       </div>`;
   }
 
+  function attachWorkerSettings() {
+    const panel = document.getElementById('vmu-worker-settings');
+    if (!panel) return;
+    const profile = panel.querySelector('#vmu-worker-profile');
+    const connect = panel.querySelector('#vmu-worker-connect');
+    const changeKey = panel.querySelector('#vmu-worker-change-key');
+    const disconnect = panel.querySelector('#vmu-worker-disconnect');
+    const status = panel.querySelector('#vmu-worker-status');
+    const keyRow = panel.querySelector('#vmu-worker-key-row');
+    const keyEntry = panel.querySelector('#vmu-worker-key-entry');
+    const key = document.createElement('input');
+    key.type = 'password';
+    key.autocomplete = 'off';
+    key.maxLength = 128;
+    key.setAttribute('aria-label', 'Ключ API');
+    key.style.cssText = 'display:block;width:100%;padding:0;border:0;outline:0;background:transparent;color:inherit;font:inherit';
+    keyEntry.attachShadow({ mode: 'closed' }).appendChild(key);
+    let savedProfile = null;
+    let remoteStatus;
+    let busy = false;
+
+    function showStatus(message, state) {
+      status.textContent = message;
+      status.parentElement.dataset.state = state;
+    }
+
+    function updateControls(activeProfile) {
+      savedProfile = activeProfile;
+      profile.value = activeProfile || profile.value;
+      profile.disabled = false;
+      connect.textContent = activeProfile ? 'Сохранить' : 'Подключить';
+      connect.disabled = false;
+      changeKey.hidden = !activeProfile;
+      disconnect.hidden = !activeProfile;
+      key.value = '';
+      keyRow.classList.toggle('vmu-sx-hidden', !!activeProfile);
+    }
+
+    async function request(action, settings = {}) {
+      const result = await chrome.runtime.sendMessage({ type: 'VMU_WORKER_SETTINGS', action, ...settings });
+      if (!result?.ok) throw new Error(result?.error || 'Настройки воркера недоступны.');
+      return result.value;
+    }
+
+    function showConnectionStatus(current) {
+      remoteStatus = current;
+      if (!current.profile) showStatus('API отключён.', 'off');
+      else if (current.message === 'API подключён.') showStatus(current.message, 'ok');
+      else if (current.message) showStatus(current.message, 'warn');
+      else showStatus('Подключаем API…', 'busy');
+    }
+
+    function openKeyEntry() {
+      keyRow.classList.remove('vmu-sx-hidden');
+      key.focus();
+    }
+
+    async function save() {
+      const name = profile.value.trim();
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) {
+        showStatus('Профиль может содержать латинские буквы, цифры, дефис и подчёркивание.', 'warn');
+        profile.focus();
+        return;
+      }
+      let token;
+      if (!savedProfile || !keyRow.classList.contains('vmu-sx-hidden')) {
+        token = key.value.trim();
+        if (!/^[A-Za-z0-9_-]{32,128}$/.test(token)) {
+          showStatus('Введи ключ API длиной от 32 до 128 символов.', 'warn');
+          key.focus();
+          return;
+        }
+      }
+      const current = await request('save', { profile: name, token });
+      updateControls(current.profile);
+      showConnectionStatus(current);
+    }
+
+    async function run(operation) {
+      if (busy) return;
+      busy = true;
+      try {
+        await operation();
+      } catch (error) {
+        showStatus(error.message, 'warn');
+      } finally {
+        busy = false;
+      }
+    }
+
+    connect.addEventListener('click', event => { if (event.isTrusted) void run(save); });
+    changeKey.addEventListener('click', event => { if (event.isTrusted && !busy) openKeyEntry(); });
+    disconnect.addEventListener('click', event => {
+      if (!event.isTrusted) return;
+      void run(async () => {
+        const current = await request('disconnect');
+        updateControls(current.profile);
+        showConnectionStatus(current);
+      });
+    });
+
+    void run(async () => {
+      const current = await request('get');
+      updateControls(current.profile);
+      showConnectionStatus(current);
+    });
+    const statusTimer = setInterval(() => {
+      if (!panel.isConnected) {
+        clearInterval(statusTimer);
+      } else if (panel.getClientRects().length) {
+        void run(async () => {
+          const current = await request('get');
+          if (current.profile !== savedProfile || profile.disabled) updateControls(current.profile);
+          if (current.profile !== remoteStatus?.profile || current.message !== remoteStatus?.message) {
+            showConnectionStatus(current);
+          }
+        });
+      }
+    }, 2000);
+  }
+
   function attachSettingsHandlers() {
+    attachWorkerSettings();
     const modeSwitch = document.getElementById('vmu-mode-switch');
     if (modeSwitch) {
       modeSwitch.addEventListener('click', e => {
@@ -6581,8 +6725,18 @@
     if (previewSwapRebuild) previewSwapRebuild.addEventListener('click', rebuildPreviewSwapIndex);
     const previewSwapExclude = document.getElementById('vmu-previewswap-exclude');
     if (previewSwapExclude) {
+      previewSwapExclude.addEventListener('input', () => previewSwapExclude.setCustomValidity(''));
       previewSwapExclude.addEventListener('change', () => {
-        settings.previewSwapExcludePlaylists = previewSwapExclude.value.trim();
+        const tokens = previewPlaylistExclusionTokens(previewSwapExclude.value);
+        if (tokens.some(token => !parsePreviewPlaylistExclusion(token))) {
+          previewSwapExclude.setCustomValidity('Вставь ссылку на плейлист ВК или числовой ID.');
+          previewSwapExclude.reportValidity();
+          return;
+        }
+        const value = [...new Set(tokens)].join(', ');
+        previewSwapExclude.value = value;
+        if (value === settings.previewSwapExcludePlaylists) return;
+        settings.previewSwapExcludePlaylists = value;
         saveSettings();
         autoRefreshPreviewIndex('settings'); // the exclusions change what the index contains
       });
@@ -6652,9 +6806,9 @@
         const dupRow = document.getElementById('vmu-dupcheck-row');
         if (dupRow) dupRow.classList.toggle('vmu-row-disabled', !settings.autoPlaylist);
         const autoAddRow = document.getElementById('vmu-autoadd-row');
-        if (autoAddRow) autoAddRow.classList.toggle('vmu-row-disabled', !(settings.autoPlaylist && settings.dupPlaylistCheck));
+        if (autoAddRow) autoAddRow.classList.toggle('vmu-row-disabled', !settings.autoPlaylist);
         const geniusValidateRow = document.getElementById('vmu-geniusvalidate-row');
-        if (geniusValidateRow) geniusValidateRow.classList.toggle('vmu-row-disabled', !(settings.autoPlaylist && settings.dupPlaylistCheck && settings.autoAddToExistingPlaylist));
+        if (geniusValidateRow) geniusValidateRow.classList.toggle('vmu-row-disabled', !(settings.autoPlaylist && settings.autoAddToExistingPlaylist));
       });
     }
 
@@ -6663,10 +6817,6 @@
       dupCheckToggle.addEventListener('change', () => {
         settings.dupPlaylistCheck = dupCheckToggle.checked;
         saveSettings();
-        const autoAddRow = document.getElementById('vmu-autoadd-row');
-        if (autoAddRow) autoAddRow.classList.toggle('vmu-row-disabled', !(settings.autoPlaylist && settings.dupPlaylistCheck));
-        const geniusValidateRow = document.getElementById('vmu-geniusvalidate-row');
-        if (geniusValidateRow) geniusValidateRow.classList.toggle('vmu-row-disabled', !(settings.autoPlaylist && settings.dupPlaylistCheck && settings.autoAddToExistingPlaylist));
       });
     }
 
@@ -6676,7 +6826,7 @@
         settings.autoAddToExistingPlaylist = autoAddToggle.checked;
         saveSettings();
         const geniusValidateRow = document.getElementById('vmu-geniusvalidate-row');
-        if (geniusValidateRow) geniusValidateRow.classList.toggle('vmu-row-disabled', !(settings.autoPlaylist && settings.dupPlaylistCheck && settings.autoAddToExistingPlaylist));
+        if (geniusValidateRow) geniusValidateRow.classList.toggle('vmu-row-disabled', !(settings.autoPlaylist && settings.autoAddToExistingPlaylist));
       });
     }
 
@@ -7014,7 +7164,7 @@
     attachSettingsHandlers();
   }
 
-  // ─── SoundCloud download panel ─────────────────────────────────────────────
+  // ─── SoundCloud and Deezer download panel ──────────────────────────────────
   // Same standalone-modal treatment as settings above — its own draggable
   // floating panel from the toolbar SC button, independent of the upload
   // dialog.
@@ -7037,7 +7187,7 @@
     modal.className = 'vmu-bulkops-panel vmu-sc-modal';
     modal.innerHTML = `
       <div class="vmu-bulkops-head">
-        <span class="vmu-bulkops-title">Скачать с SoundCloud</span>
+        <span class="vmu-bulkops-title">SoundCloud и Deezer</span>
         <button type="button" class="vmu-check-close" id="vmu-sc-modal-close" title="Закрыть">${ICON_CLOSE}</button>
       </div>
       <div class="vmu-bulkops-body">${buildSoundCloudPanel()}</div>
@@ -7057,61 +7207,70 @@
     return `
       <div id="vmu-sc-panel" style="display:none">
         <div class="vmu-sc-row">
-          <input type="text" id="vmu-sc-input" class="vmu-sc-input" placeholder="Ссылка на трек или сет SoundCloud…" spellcheck="false" autocomplete="off">
+          <input type="text" id="vmu-sc-input" class="vmu-sc-input" aria-label="Ссылка SoundCloud или Deezer" aria-describedby="vmu-sc-hint" placeholder="Ссылка на трек, альбом или плейлист" spellcheck="false" autocomplete="off">
           <button type="button" id="vmu-sc-download-btn" class="vmu-pick-btn vmu-sc-download-btn">Скачать</button>
         </div>
-        <div id="vmu-sc-status" class="vmu-sc-status"></div>
+        <div id="vmu-sc-hint" class="vmu-sc-status">Deezer: доступные 30-секундные превью в MP3.</div>
+        <div id="vmu-sc-status" class="vmu-sc-status" role="status"></div>
       </div>`;
   }
 
   function scMsg(type, payload) {
     return new Promise(resolve => {
-      try { chrome.runtime.sendMessage({ type, ...payload }, res => resolve(res)); }
+      try {
+        chrome.runtime.sendMessage({ type, ...payload }, res => {
+          const error = chrome.runtime.lastError;
+          resolve(error ? { ok: false, error: error.message } : res);
+        });
+      }
       catch { resolve({ ok: false, error: 'extension context error' }); }
     });
-  }
-
-  function setScStatus(text, kind) {
-    const el = document.getElementById('vmu-sc-status');
-    if (!el) return;
-    el.textContent = text;
-    el.className = 'vmu-sc-status' + (kind ? ` vmu-sc-status-${kind}` : '');
   }
 
   async function handleSoundCloudDownload() {
     const input = document.getElementById('vmu-sc-input');
     const btn = document.getElementById('vmu-sc-download-btn');
-    const url = (input?.value || '').trim();
-    if (!/^https?:\/\/([a-z0-9-]+\.)?(soundcloud\.com|snd\.sc)\//i.test(url)) {
-      setScStatus('Вставьте ссылку на трек или сет soundcloud.com', 'error');
+    const status = document.getElementById('vmu-sc-status');
+    if (!input || !btn || !status || btn.disabled) return;
+    const setStatus = (text, kind) => {
+      status.textContent = text;
+      status.className = 'vmu-sc-status' + (kind ? ` vmu-sc-status-${kind}` : '');
+    };
+    const url = input.value.trim();
+    const isDeezer = /^https?:\/\/(?:(?:www|link)\.)?deezer\.com\//i.test(url);
+    if (!isDeezer && !/^https?:\/\/([a-z0-9-]+\.)?(soundcloud\.com|snd\.sc)\//i.test(url)) {
+      setStatus('Вставьте ссылку SoundCloud или Deezer', 'error');
       return;
     }
-    if (btn) { btn.disabled = true; btn.textContent = 'Скачиваем…'; }
-    setScStatus('Получаем информацию о треке…');
+    btn.disabled = true;
+    btn.textContent = 'Скачиваем…';
+    setStatus(isDeezer ? 'Ищем превью Deezer…' : 'Получаем информацию о треке…');
+    try {
+      const res = await scMsg(isDeezer ? 'VKD_DEEZER_RESOLVE' : 'VKD_SC_RESOLVE', { url });
+      if (!res?.ok) {
+        setStatus('Ошибка: ' + (res?.error || 'не удалось получить треки'), 'error');
+        return;
+      }
 
-    const res = await scMsg('VKD_SC_RESOLVE', { url });
-    if (!res?.ok) {
-      setScStatus('Ошибка: ' + (res?.error || 'не удалось получить трек'), 'error');
-      if (btn) { btn.disabled = false; btn.textContent = 'Скачать'; }
-      return;
+      const { tracks } = res;
+      const folder = isDeezer ? res.folder : 'SoundCloud';
+      let ok = 0, fail = 0;
+      for (const track of tracks) {
+        setStatus(`Скачиваем ${ok + fail + 1}/${tracks.length}: ${track.artist} — ${track.title}`);
+        const download = await scMsg('VKD_DOWNLOAD', { url: track.url, filename: track.filename, folder });
+        if (download?.ok) ok++; else fail++;
+      }
+
+      const skipped = res.failedCount || 0;
+      const parts = [isDeezer ? `Начато скачивание превью: ${ok}` : `Готово — скачано: ${ok}`];
+      if (fail) parts.push(`ошибок запуска: ${fail}`);
+      if (skipped) parts.push(`пропущено (${isDeezer ? 'нет превью' : 'нет прямого потока'}): ${skipped}`);
+      setStatus(parts.join(', '), fail || skipped ? 'error' : 'done');
+      if (ok && !fail && input.value.trim() === url) input.value = '';
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Скачать';
     }
-
-    const tracks = res.tracks;
-    let ok = 0, fail = 0;
-    for (const t of tracks) {
-      setScStatus(`Скачиваем ${ok + fail + 1}/${tracks.length}: ${t.artist} — ${t.title}`);
-      const dl = await scMsg('VKD_DOWNLOAD', { url: t.url, filename: t.filename, folder: 'SoundCloud' });
-      if (dl?.ok) ok++; else fail++;
-    }
-
-    const skipped = res.failedCount || 0;
-    const parts = [`скачано: ${ok}`];
-    if (fail) parts.push(`ошибок сохранения: ${fail}`);
-    if (skipped) parts.push(`пропущено (нет прямого потока): ${skipped}`);
-    setScStatus(`Готово — ${parts.join(', ')}`, fail || skipped ? 'error' : 'done');
-
-    if (btn) { btn.disabled = false; btn.textContent = 'Скачать'; }
-    if (ok && !fail) input.value = '';
   }
 
   function attachSoundCloudHandlers() {
@@ -7155,9 +7314,9 @@
     if (tracker?.view.isConnected) {
       const row = tracker.rows[idx];
       if (!row || !NATIVE_UPLOAD_CANCELLABLE.has(row.state) || row.cancelRequested) return;
-      if (tracker.handedOff) {
+      if (tracker.handedOff && row.state !== 'retry') {
         row.cancelRequested = true;
-        window.postMessage({ type: 'VMU_CANCEL_UPLOAD', trackId: row.id }, '*');
+        window.postMessage({ type: 'VMU_CANCEL_UPLOAD', trackId: row.attemptId }, '*');
       } else {
         row.state = 'cancelled';
       }
@@ -7301,10 +7460,10 @@
   // again; the old code is untouched below, just unreachable.
   const NATIVE_HANDOFF_ONLY = true;
 
-  const NATIVE_UPLOAD_ACTIVE = new Set(['preparing', 'waiting', 'uploading', 'saving']);
-  const NATIVE_UPLOAD_CANCELLABLE = new Set(['preparing', 'waiting', 'uploading']);
+  const NATIVE_UPLOAD_ACTIVE = new Set(['preparing', 'waiting', 'uploading', 'saving', 'retry']);
+  const NATIVE_UPLOAD_CANCELLABLE = new Set(['preparing', 'waiting', 'uploading', 'retry']);
 
-  function startNativeUploadTracker(files) {
+  function startNativeUploadTracker(files, retryPass) {
     const box = getUploadDialog();
     const view = box?.querySelector('#vmu-embedded');
     const list = view?.querySelector('#vmu-list');
@@ -7315,8 +7474,11 @@
       box,
       view,
       list,
+      retryPass,
+      url: location.href,
       rows: files.map((file, index) => ({ file, index, state: 'waiting', progress: null, reason: '' })),
       timer: null,
+      retryTimer: null,
       closeTimer: null,
       observer: null,
       preparing: true,
@@ -7326,6 +7488,7 @@
     list.setAttribute('aria-label', 'Очередь загрузки');
     for (const row of tracker.rows) {
       row.id = `${tracker.id}:${row.index}`;
+      row.attemptId = row.id;
       row.element = document.createElement('div');
       list.append(row.element);
     }
@@ -7349,16 +7512,18 @@
 
   function releaseNativeUploadTracker(tracker) {
     clearTimeout(tracker.timer);
+    clearTimeout(tracker.retryTimer);
     clearTimeout(tracker.closeTimer);
     tracker.observer.disconnect();
     if (nativeUploadTracker === tracker) nativeUploadTracker = null;
   }
 
   function renderNativeUploadTracker(tracker) {
+    if (tracker.workerBatchId) workerRememberUpload(tracker);
     const states = {
       preparing: 'Подготовка', waiting: 'В очереди', uploading: 'Загружается',
       saving: 'ВК сохраняет', done: 'Загружен', error: 'Ошибка', unconfirmed: 'Нет подтверждения',
-      cancelled: 'Отменён',
+      cancelled: 'Отменён', retry: 'Ждёт повтора',
     };
     for (const row of tracker.rows) {
       const el = row.element;
@@ -7377,7 +7542,8 @@
         name.textContent = row.file.name.replace(/\.mp3$/i, '');
         name.title = row.file.name;
         const status = el.querySelector('.vmu-sz');
-        status.textContent = row.cancelRequested ? 'Отмена…' : states[row.state];
+        status.textContent = row.cancelRequested ? 'Отмена…' :
+          tracker.retryPass && row.state === 'uploading' ? 'Повтор загрузки…' : states[row.state];
         if (row.reason) status.title = row.reason;
         if (row.state === 'error') {
           const marker = document.createElement('button');
@@ -7451,6 +7617,7 @@
     const clearButton = tracker.box.querySelector('#vmu-clear');
     if (clearButton) clearButton.style.display = tracker.preparing || active ? 'none' : '';
     if (!active) clearTimeout(tracker.timer);
+    scheduleNativeUploadRetry(tracker);
     if (tracker.handedOff && done === tracker.rows.length && !tracker.closeTimer) {
       tracker.closeTimer = setTimeout(() => {
         if (nativeUploadTracker === tracker && tracker.box.isConnected) closeUploadModal(tracker.box);
@@ -7474,7 +7641,7 @@
     tracker.timer = setTimeout(() => {
       if (nativeUploadTracker !== tracker) return;
       for (const row of tracker.rows) {
-        if (!NATIVE_UPLOAD_ACTIVE.has(row.state)) continue;
+        if (!NATIVE_UPLOAD_ACTIVE.has(row.state) || row.state === 'retry') continue;
         row.state = 'unconfirmed';
         row.cancelRequested = false;
         row.reason = 'ВК не прислал результат для этого файла.';
@@ -7483,11 +7650,148 @@
     }, 120_000);
   }
 
+  function isNativeUploadLimit(data) {
+    return [6, 9, 29, 429].includes(Number(data.errorCode)) ||
+      /flood[\s_-]*control|rate[\s_-]*limit|too many (?:requests|uploads)|http\s*429|флуд|лимит.{0,30}загруз|загруз.{0,30}лимит|слишком много (?:запросов|аудиозаписей|загрузок)|так много аудиозаписей/i.test(data.errorMsg || '');
+  }
+
+  function canRetryNativeUpload(tracker, row) {
+    return tracker.handedOff && !tracker.uploadLimit && !tracker.retryPass && !!row.retryFile;
+  }
+
+  function stopNativeUploadRetries(tracker) {
+    tracker.uploadLimit = true;
+    for (const row of tracker.rows) {
+      if (row.state !== 'retry') continue;
+      row.state = 'error';
+      row.reason += ' Повтор отменён: ВК ограничил загрузки.';
+    }
+    clearTimeout(tracker.retryTimer);
+    tracker.retryTimer = null;
+  }
+
+  const NATIVE_RETRY_KEY = 'vmu-native-upload-retry';
+  const NATIVE_RETRY_TTL = 15 * 60_000;
+
+  async function nativeRetryCache(operation) {
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open(NATIVE_RETRY_KEY, 1);
+      request.onupgradeneeded = () => {
+        request.result.createObjectStore('batches', { keyPath: 'id' })
+          .createIndex('expiresAt', 'expiresAt');
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    try {
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction('batches', 'readwrite');
+        tx.oncomplete = resolve;
+        tx.onabort = () => reject(tx.error);
+        operation(tx.objectStore('batches'));
+      });
+    } finally {
+      db.close();
+    }
+  }
+
+  function nativeRetryRows(tracker) {
+    if (tracker.preparing || tracker.retryPass || tracker.uploadLimit || !tracker.handedOff ||
+        tracker.rows.some(row => row.state !== 'retry' && NATIVE_UPLOAD_ACTIVE.has(row.state))) return [];
+    return tracker.rows.filter(row => row.state === 'retry');
+  }
+
+  function scheduleNativeUploadRetry(tracker) {
+    if (tracker.retryTimer || !nativeRetryRows(tracker).length) return;
+    tracker.retryTimer = setTimeout(async () => {
+      let saved = false;
+      let reloading = false;
+      const rows = nativeRetryRows(tracker);
+      try {
+        if (nativeUploadTracker !== tracker || location.href !== tracker.url || !rows.length || autoPlaylistRunning) return;
+        const confirmedRows = tracker.playlist ? tracker.rows.filter(row => row.state === 'done') : [];
+        const batch = {
+          id: tracker.id,
+          workerBatchId: tracker.workerBatchId,
+          url: tracker.url,
+          expiresAt: Date.now() + NATIVE_RETRY_TTL,
+          items: rows.map(row => ({ file: row.retryFile, tags: row.tags, order: row.index })),
+          playlist: tracker.playlist && {
+            ownerId: tracker.playlist.ownerId,
+            confirmed: confirmedRows.map(row => ({
+              file: { name: row.transferName }, status: 'done', tags: row.tags, order: row.index,
+            })),
+          },
+        };
+        await nativeRetryCache(store => {
+          const expired = store.index('expiresAt').openKeyCursor(IDBKeyRange.upperBound(Date.now()));
+          expired.onsuccess = () => {
+            const cursor = expired.result;
+            if (!cursor) return;
+            store.delete(cursor.primaryKey);
+            cursor.continue();
+          };
+          store.put(batch);
+        });
+        saved = true;
+        // A late success, cancellation, or limit can arrive while the files are being cached.
+        const currentRows = nativeRetryRows(tracker);
+        if (nativeUploadTracker !== tracker || location.href !== tracker.url ||
+            rows.length !== currentRows.length || rows.some((row, i) => row !== currentRows[i]) ||
+            (tracker.playlist && tracker.rows.filter(row => row.state === 'done').length !== confirmedRows.length)) return;
+        sessionStorage.setItem(NATIVE_RETRY_KEY, tracker.id);
+        location.reload();
+        reloading = true;
+      } catch (error) {
+        console.warn('[VMU] Could not cache upload retry:', error);
+        for (const row of rows) {
+          if (row.state !== 'retry') continue;
+          row.state = 'error';
+          row.reason += ' Не удалось сохранить файл для повтора.';
+        }
+      } finally {
+        if (!reloading) {
+          if (saved) {
+            await nativeRetryCache(store => store.delete(tracker.id)).catch(console.warn);
+          }
+          tracker.retryTimer = null;
+          if (nativeUploadTracker === tracker && location.href === tracker.url) renderNativeUploadTracker(tracker);
+        }
+      }
+    }, 1500);
+  }
+
+  async function resumeNativeUploadRetry() {
+    try {
+      const id = sessionStorage.getItem(NATIVE_RETRY_KEY);
+      if (!id) return;
+      sessionStorage.removeItem(NATIVE_RETRY_KEY);
+      let batch;
+      await nativeRetryCache(store => {
+        const request = store.get(id);
+        request.onsuccess = () => { batch = request.result; };
+        store.delete(id);
+      });
+      if (!batch || batch.expiresAt <= Date.now() || batch.url !== location.href) return;
+      showProgressToast('Открываем окно для повтора загрузки…', { id: NATIVE_RETRY_KEY });
+      if (!await bulkalbOpenUploadDialog(batch.url) || batch.url !== location.href) {
+        throw new Error('Не удалось открыть окно загрузки ВК.');
+      }
+      showProgressToast('Повторная загрузка треков: ' + batch.items.length, {
+        id: NATIVE_RETRY_KEY, kind: 'done',
+      });
+      await handoffFilesNatively(batch.items.map(item => item.file), batch);
+    } catch (error) {
+      console.warn('[VMU] Could not resume upload retry:', error);
+      showProgressToast('Не удалось запустить повтор загрузки', { id: NATIVE_RETRY_KEY, kind: 'error' });
+    }
+  }
+
   function updateNativeUploadTracker(data) {
     const tracker = nativeUploadTracker;
     if (!tracker || !data) return;
     if (data.type === 'VK_UPLOAD_CANCEL_RESULT') {
-      const row = tracker.rows.find(entry => entry.id === data.trackId);
+      const row = tracker.rows.find(entry => entry.attemptId === data.trackId);
       if (!row?.cancelRequested) return;
       row.cancelRequested = false;
       if (data.ok) {
@@ -7503,11 +7807,12 @@
     if (data.type === 'VK_HANDOFF_DISPATCHED') {
       if (data.batchId !== tracker.id) return;
       resetUploadTrackerDeadline(tracker);
-      const single = tracker.rows.filter(row => row.state !== 'error' && row.state !== 'cancelled').length === 1;
-      for (const row of tracker.rows) {
+      const rows = data.trackIds ? tracker.rows.filter(row => data.trackIds.includes(row.attemptId)) : tracker.rows;
+      const single = rows.filter(row => row.state === 'waiting').length === 1;
+      for (const row of rows) {
         if (row.state !== 'waiting') continue;
         if (!data.ok) {
-          row.state = 'error';
+          row.state = canRetryNativeUpload(tracker, row) ? 'retry' : 'error';
           row.reason = 'Не удалось передать файл в окно загрузки ВК.';
         } else if (single) {
           // With a single file its identity is known as soon as VK receives it.
@@ -7518,24 +7823,37 @@
       return;
     }
     if (!['VK_UPLOAD_STARTED', 'VK_UPLOAD_PROGRESS', 'VK_UPLOAD_SAVING', 'VK_UPLOAD_DONE'].includes(data.type)) return;
-    const matching = data.trackId ? tracker.rows.filter(row => row.id === data.trackId) :
+    const matching = data.trackId ? tracker.rows.filter(row => row.attemptId === data.trackId) :
       data.fileName ? tracker.rows.filter(row => row.transferName === data.fileName) : [];
-    if (matching.length !== 1) return;
+    const limit = data.type === 'VK_UPLOAD_DONE' && data.error && isNativeUploadLimit(data);
+    if (limit && (!data.trackId || matching.length === 1)) stopNativeUploadRetries(tracker);
+    if (matching.length !== 1) {
+      if (limit) renderNativeUploadTracker(tracker);
+      return;
+    }
     const [row] = matching;
-    if (!NATIVE_UPLOAD_ACTIVE.has(row.state) && !(row.state === 'unconfirmed' && data.type === 'VK_UPLOAD_DONE')) return;
+    const completed = data.type === 'VK_UPLOAD_DONE' && data.confirmed;
+    if ((row.state === 'retry' && !completed) || (!NATIVE_UPLOAD_ACTIVE.has(row.state) &&
+        !(row.state === 'unconfirmed' && data.type === 'VK_UPLOAD_DONE'))) {
+      if (limit) renderNativeUploadTracker(tracker);
+      return;
+    }
     if (data.type === 'VK_UPLOAD_SAVING') {
       row.state = 'saving';
       row.progress = 1;
     } else if (data.type === 'VK_UPLOAD_DONE') {
+      const cancelled = row.cancelRequested && !data.confirmed;
       row.cancelRequested = false;
-      row.state = data.error ? 'error' : data.confirmed ? 'done' : 'unconfirmed';
-      if (data.error) {
-        row.reason = Number(data.errorCode) === 270
+      row.state = cancelled ? 'cancelled' : data.error ? 'error' : data.confirmed ? 'done' : 'unconfirmed';
+      if (data.error && !cancelled) {
+        const denied = Number(data.errorCode) === 270;
+        row.reason = limit ? 'ВК ограничил загрузки. Повторная попытка не запущена.' : denied
           ? 'Запись удалена по требованию правообладателя. ВК запрещает её повторную загрузку.'
           : typeof data.errorMsg === 'string' && data.errorMsg.trim()
             ? data.errorMsg.trim().slice(0, 500)
             : data.aborted ? 'Загрузка прервана.' : 'ВК не сообщил причину ошибки.';
-      } else if (!data.confirmed) row.reason = 'ВК не подтвердил сохранение записи.';
+        if (!denied && canRetryNativeUpload(tracker, row)) row.state = 'retry';
+      } else row.reason = data.confirmed || cancelled ? '' : (data.unconfirmedMsg || 'ВК не подтвердил сохранение записи.');
     } else if (row.state !== 'saving') {
       row.state = 'uploading';
       if (data.type === 'VK_UPLOAD_PROGRESS' && data.total > 0) {
@@ -7950,59 +8268,24 @@
     box.remove();
   }
 
-  // Reads ID3 (for auto-meta), then hands every file straight to VK's own
-  // hidden native file input (see VK_HANDOFF_FILES in injected.js) and lets
-  // VK's own dialog do the rest — no progress/status tracking on our side.
-  async function handoffFilesNatively(files) {
+  // Retry batches already contain the prepared files and their metadata.
+  async function handoffFilesNatively(files, retry = null, {
+    autoPlaylist = settings.autoPlaylist, workerBatchId = retry?.workerBatchId,
+  } = {}) {
     if (nativeUploadTracker?.preparing || nativeUploadTracker?.rows.some(row => NATIVE_UPLOAD_ACTIVE.has(row.state))) return;
-    const tracker = startNativeUploadTracker(files);
+    const tracker = startNativeUploadTracker(files, !!retry);
     if (!tracker) return;
+    tracker.workerBatchId = workerBatchId;
+    tracker.workerPositions = retry?.items.map(item => item.order);
     const uploadLocation = location.href;
-    // Claim the auto-playlist slot synchronously, before any `await` below —
-    // if addFiles() ever fires twice for what's really one upload action
-    // (observed live: two near-identical empty playlists both created from
-    // the same drop), the old code only checked !autoPlaylistRunning AFTER
-    // the whole ID3-reading loop, which is full of await points. Both
-    // concurrent calls would sail through that check while the flag was
-    // still false and each create their own playlist. Checking-and-setting
-    // here, with no await in between, closes that race (single-threaded JS
-    // runs this synchronous prefix to completion before yielding).
-    //
-    // autoPlaylistClaimed is released as soon as THIS batch is either
-    // dropped or hand off to enqueueAutoPlaylist below — it only needs to
-    // survive the synchronous prefix above, not the whole upload+dup-check+
-    // track-search pipeline. Holding it that long is what used to silently
-    // swallow a retried track that finished uploading while an earlier
-    // batch's runAutoPlaylist was still busy: the retry's own synchronous
-    // check saw the flag still held, decided not to track, and its tracks
-    // never got fed into auto-playlist at all.
-    const shouldTrackPlaylist = settings.autoPlaylist && !autoPlaylistClaimed;
-    if (shouldTrackPlaylist) autoPlaylistClaimed = true;
+    const shouldTrackPlaylist = retry ? !!retry.playlist : autoPlaylist;
+    const ownerId = retry ? retry.playlist?.ownerId : shouldTrackPlaylist ? getVkUserId() : null;
     const startCountEarly = shouldTrackPlaylist ? getPageTrackCount() : null;
-
-    // Best-effort per-file failure tracking for this batch: injected.js's
-    // upload-response interception posts VK_UPLOAD_DONE with
-    // {fileName, error} whenever it manages to correlate a response back to
-    // a specific file. That correlation isn't guaranteed under native
-    // handoff (VK's newer transport sometimes hands back fileName: null —
-    // see NATIVE_HANDOFF_ONLY above), so this is a bonus, not a primary
-    // signal: when it DOES resolve, it lets us drop a track that's known to
-    // have failed (VK's own "не удалось загрузить" rejection, e.g. a
-    // duplicate) from the auto-playlist search instead of scrolling the
-    // whole community catalog to the bottom hunting for it.
-    const failedTrackIds = new Set();
-    const onUploadDone = (e) => {
-      if (e.source !== window || e.data?.type !== 'VK_UPLOAD_DONE') return;
-      if (!e.data.error) return;
-      const rows = e.data.trackId ? tracker.rows.filter(row => row.id === e.data.trackId) :
-        e.data.fileName ? tracker.rows.filter(row => row.transferName === e.data.fileName) : [];
-      if (rows.length === 1) failedTrackIds.add(rows[0].id);
-    };
-    if (shouldTrackPlaylist) window.addEventListener('message', onUploadDone);
+    tracker.playlist = shouldTrackPlaylist ? { ownerId } : null;
 
     let items = [];
     let batchItems = [];
-    const slimActive = settings.slimEnabled;
+    const slimActive = !retry && settings.slimEnabled;
     let slimIdx = 0;
     for (const f of files) {
       if (!tracker.box.isConnected) break;
@@ -8021,10 +8304,12 @@
       // Read unconditionally (not just under autoMeta) — auto-playlist needs
       // these tags for its title/description/track-order logic below even
       // when the user doesn't want tags rewritten into the file itself.
-      let tags = {};
-      try { tags = await readID3(f); } catch {}
+      let tags = retry?.items[row.index].tags || {};
+      if (!retry) {
+        try { tags = await readID3(f); } catch {}
+      }
       if (row.state === 'cancelled') continue;
-      if (settings.autoMeta) {
+      if (!retry && settings.autoMeta) {
         try {
           const artistSplit = splitTrailingTagJunk(tags.TPE1 || tags.TPE2);
           const titleSplit = splitTrailingTagJunk(tags.TIT2);
@@ -8062,8 +8347,10 @@
         if (row.state === 'cancelled') continue;
         items.push({ name: file.name, mimeType: file.type || 'audio/mpeg', buffer, trackId: row.id });
         row.transferName = file.name;
+        row.retryFile = file;
+        row.tags = tags;
         row.state = 'waiting';
-        batchItems.push({ file, tags, status: 'done', row });
+        batchItems.push({ file, tags, status: 'done', row, order: retry?.items[row.index].order ?? row.index });
       } catch {
         if (row.state === 'cancelled') continue;
         row.state = 'error';
@@ -8080,8 +8367,6 @@
       if (items.length) {
         updateNativeUploadTracker({ type: 'VK_HANDOFF_DISPATCHED', batchId: tracker.id, ok: false });
       }
-      if (shouldTrackPlaylist) autoPlaylistClaimed = false;
-      window.removeEventListener('message', onUploadDone);
       return;
     }
     // Optimistic count — without per-file confirmation from VK we can't know
@@ -8096,47 +8381,42 @@
     window.postMessage({ type: 'VK_HANDOFF_FILES', batchId: tracker.id, items }, '*', items.map(i => i.buffer));
 
     if (shouldTrackPlaylist) {
+      autoPlaylistWaiting++;
       showProgressToast('Ждём подтверждения загрузки…', { id: 'vmu-autoplaylist' });
-      const eligible = () => batchItems.filter(item => !['cancelled', 'error'].includes(item.row.state) && !failedTrackIds.has(item.row.id));
-      const confirmed = () => batchItems.filter(item => item.row.state === 'done').length;
-      waitForTrackCountIncrease(startCountEarly, () => eligible().length, null, null, confirmed)
+      const eligible = () => batchItems.filter(item => !['cancelled', 'error', 'retry'].includes(item.row.state));
+      const confirmed = () => batchItems.filter(item => item.row.state === 'done');
+      const retryPending = () => nativeUploadTracker === tracker && batchItems.some(({ row }) =>
+        row.state === 'retry' || (tracker.retryPass && NATIVE_UPLOAD_ACTIVE.has(row.state)));
+      waitForTrackCountIncrease(startCountEarly, () => eligible().length, null, null, () => confirmed().length, retryPending)
         .then(async gained => {
-          autoPlaylistClaimed = false; // decided — a new upload can claim the next slot now
-          window.removeEventListener('message', onUploadDone);
-          if (batchItems.every(item => item.row.state === 'cancelled')) {
+          const previous = retry?.playlist?.confirmed || [];
+          if (!previous.length && batchItems.every(item => item.row.state === 'cancelled')) {
             showProgressToast('Загрузка отменена', { id: 'vmu-autoplaylist', kind: 'done' });
             return;
           }
-          if (gained <= 0) {
-            showProgressToast('Ошибка: загрузка не подтвердилась, плейлист не создан', { id: 'vmu-autoplaylist', kind: 'error' });
+          const survivors = eligible();
+          const certain = confirmed();
+          const uploaded = gained >= survivors.length && !tracker.uploadLimit ? survivors : certain;
+          const playlistItems = [...previous, ...uploaded].sort((a, b) => a.order - b.order);
+          if (!playlistItems.length) {
+            showProgressToast(tracker.uploadLimit
+              ? 'ВК ограничил загрузки на сегодня'
+              : 'Загрузка не подтвердилась, плейлист не создан', { id: 'vmu-autoplaylist', kind: 'error' });
             return;
           }
-          if (gained < items.length) {
-            // Fewer tracks landed than we sent — at least one failed
-            // server-side after leaving our code (duplicate, rejected by
-            // VK, etc). If VK_UPLOAD_DONE positively identified enough
-            // failures to account for the whole shortfall, drop exactly
-            // those and search for the rest as usual; otherwise we can't
-            // tell WHICH ones are missing, and searching for all of them
-            // would scroll the whole catalog hunting for tracks that were
-            // never actually added.
-            const survivors = eligible();
-            if (survivors.length === gained) {
-              showProgressToast(`${items.length - gained} из ${items.length} не загрузились — пропускаем их и добавляем остальные…`, { id: 'vmu-autoplaylist' });
-              await waitForTrackedUploadToClose(tracker);
-              enqueueAutoPlaylist(survivors);
-              return;
-            }
-            showProgressToast(`Загружено ${gained} из ${items.length} — часть треков не удалось загрузить, плейлист не создан автоматически`, { id: 'vmu-autoplaylist', kind: 'error' });
-            return;
+          if (uploaded.length < batchItems.length) {
+            const prefix = tracker.uploadLimit ? 'ВК ограничил загрузки. ' : '';
+            showProgressToast(prefix + 'Подтверждено треков: ' + uploaded.length + ' из ' + batchItems.length, { id: 'vmu-autoplaylist' });
           }
           await waitForTrackedUploadToClose(tracker);
-          enqueueAutoPlaylist(eligible());
+          enqueueAutoPlaylist(playlistItems, undefined, ownerId);
         })
         .catch(err => {
-          autoPlaylistClaimed = false;
-          window.removeEventListener('message', onUploadDone);
-          showProgressToast(`Ошибка: ${translateError(err.message)}`, { id: 'vmu-autoplaylist', kind: 'error' });
+          showProgressToast('Ошибка: ' + translateError(err.message), { id: 'vmu-autoplaylist', kind: 'error' });
+        })
+        .finally(() => {
+          autoPlaylistWaiting--;
+          scheduleAutoPlaylistRefresh();
         });
     }
   }
@@ -8151,7 +8431,6 @@
       handoffFilesNatively(files);
       return;
     }
-    autoPlaylistClaimed = false;
     files.forEach(f => {
       const item = { id: ++itemIdCounter, file: f, status: 'pending', errorMsg: null, tags: {}, progress: 0 };
       fileQueue.push(item);
@@ -8384,7 +8663,7 @@
   // shouldStop(collectedMap) (optional): asked after every pull — return true
   // to stop scrolling right there, e.g. once the caller has found everything
   // it was looking for. Without it the scan runs to `limit` / the end.
-  async function harvestPageTracks(onProgress, limit, shouldStop) {
+  async function harvestPageTracks(onProgress, limit, shouldStop, { fromStart = false } = {}) {
     const collected = new Map();
     const scanRoot = getPageScanRoot();
 
@@ -8421,54 +8700,59 @@
       await waitForMarkRows();
     }
 
-    await refreshStamps();
-    pull();
-    if (onProgress) onProgress(collected.size);
-    let stopRequested = !!shouldStop && shouldStop(collected);
-
-    // Scroll-and-harvest loop. Stops on either:
-    //   - limit reached
-    //   - lazy-load is exhausted (stable count for 15 iterations)
-    //   - the caller's shouldStop says it has what it needs
-    //
-    // Plain `scrollTop = scrollHeight` triggers VK's lazy-load only for the
-    // first few batches — measured live on a 684-row library, it plateaued
-    // at ~340 rows. VK's IntersectionObserver seems to need *motion*, not
-    // just being at the bottom. Mixing in a backwards scroll and a periodic
-    // `scrollIntoView` on the last row keeps the observer firing all the way
-    // to the end (verified live — full 684/684 with the same library).
-    let stable = 0, last = collected.size;
-    const MAX_ITER = 200;
-    const STABLE_LIMIT = 15;
-    for (let i = 0; i < MAX_ITER && stable < STABLE_LIMIT && !stopRequested; i++) {
-      if (limit && collected.size >= limit) break;
-      if (sc) {
-        // Every 3rd iter, jump up first so the next scroll-to-bottom registers
-        // as fresh motion. This wakes lazy-load up after it plateaus.
-        if (i % 3 === 2) {
-          sc.scrollTop = Math.max(0, sc.scrollHeight - sc.clientHeight - 1000);
-          await sleep(120);
-        }
-        sc.scrollTop = sc.scrollHeight;
-      }
-      await sleep(450);
-      // Every 4th iter, ask the LAST currently-mounted row to scrollIntoView.
-      // This pokes VK's bottom-sentinel even when scrollHeight already matches.
-      if (i % 4 === 3) {
-        const rows = scanRoot.querySelectorAll('[data-testid$="MusicTrackRow"], [class*="vkitAudioRow__root"]');
-        const lastRow = rows[rows.length - 1];
-        if (lastRow) lastRow.scrollIntoView({ block: 'end' });
-        await sleep(300);
+    try {
+      if (fromStart && sc && initialTop > 0) {
+        sc.scrollTop = 0;
+        await sleep(180);
       }
       await refreshStamps();
       pull();
       if (onProgress) onProgress(collected.size);
-      if (collected.size === last) stable++; else { stable = 0; last = collected.size; }
-      if (shouldStop && !stopRequested) stopRequested = shouldStop(collected);
-    }
+      let stopRequested = !!shouldStop && shouldStop(collected);
 
-    // Restore scroll position so the user lands where they were
-    if (sc) sc.scrollTop = initialTop;
+      // Scroll-and-harvest loop. Stops on either:
+      //   - limit reached
+      //   - lazy-load is exhausted (stable count for 15 iterations)
+      //   - the caller's shouldStop says it has what it needs
+      //
+      // Plain `scrollTop = scrollHeight` triggers VK's lazy-load only for the
+      // first few batches — measured live on a 684-row library, it plateaued
+      // at ~340 rows. VK's IntersectionObserver seems to need *motion*, not
+      // just being at the bottom. Mixing in a backwards scroll and a periodic
+      // `scrollIntoView` on the last row keeps the observer firing all the way
+      // to the end (verified live — full 684/684 with the same library).
+      let stable = 0, last = collected.size;
+      const MAX_ITER = 200;
+      const STABLE_LIMIT = 15;
+      for (let i = 0; i < MAX_ITER && stable < STABLE_LIMIT && !stopRequested; i++) {
+        if (limit && collected.size >= limit) break;
+        if (sc) {
+          // Every 3rd iter, jump up first so the next scroll-to-bottom registers
+          // as fresh motion. This wakes lazy-load up after it plateaus.
+          if (i % 3 === 2) {
+            sc.scrollTop = Math.max(0, sc.scrollHeight - sc.clientHeight - 1000);
+            await sleep(120);
+          }
+          sc.scrollTop = sc.scrollHeight;
+        }
+        await sleep(450);
+        // Every 4th iter, ask the LAST currently-mounted row to scrollIntoView.
+        // This pokes VK's bottom-sentinel even when scrollHeight already matches.
+        if (i % 4 === 3) {
+          const rows = scanRoot.querySelectorAll('[data-testid$="MusicTrackRow"], [class*="vkitAudioRow__root"]');
+          const lastRow = rows[rows.length - 1];
+          if (lastRow) lastRow.scrollIntoView({ block: 'end' });
+          await sleep(300);
+        }
+        await refreshStamps();
+        pull();
+        if (onProgress) onProgress(collected.size);
+        if (collected.size === last) stable++; else { stable = 0; last = collected.size; }
+        if (shouldStop && !stopRequested) stopRequested = shouldStop(collected);
+      }
+    } finally {
+      if (sc) sc.scrollTop = initialTop;
+    }
 
     // Honour the limit strictly — trim insertion-ordered Map to first N
     if (limit && collected.size > limit) {
@@ -8501,7 +8785,6 @@
       // being stale, its scrollable track list would otherwise be a candidate
       // for findPageScroller() (used by harvestPageTracks below and by
       // scrollPageToTrackId's on-demand click-to-jump).
-      document.getElementById('vmu-check-panel')?._vmuCleanup?.();
       document.getElementById('vmu-check-panel')?.remove();
 
       // 3) harvest tracks from the page (default: first 100; full page on demand)
@@ -8628,9 +8911,8 @@
 
   // Makes a fixed-position panel draggable by a handle inside it (its header,
   // typically) — pointer events so mouse and touch both work with one
-  // listener set. Switches the panel from whatever positioning it started
-  // with (e.g. `right`-anchored) to an explicit left/top pair on first drag,
-  // clamped so it can't be dragged fully off-screen. A click on a button/link
+  // listener set. Switches from centered placement to explicit coordinates
+  // on the first drag and keeps the panel within the viewport. A button/link
   // inside the handle (the panel's own close button) starts no drag.
   function makePanelDraggable(panel, handle) {
     let startX = 0, startY = 0, startLeft = 0, startTop = 0, dragging = false;
@@ -8643,9 +8925,6 @@
       panel.style.left = startLeft + 'px';
       panel.style.top = startTop + 'px';
       panel.style.right = 'auto';
-      // Marks the panel as manually placed so any auto-repositioning logic
-      // elsewhere (e.g. positionAudioFxUI/positionCheckPanel reacting to
-      // resize or reopen) can skip and leave the user's placement alone.
       panel.dataset.vmuUserMoved = '1';
       handle.setPointerCapture(e.pointerId);
       handle.classList.add('vmu-dragging');
@@ -8653,8 +8932,8 @@
     handle.addEventListener('pointermove', e => {
       if (!dragging) return;
       const dx = e.clientX - startX, dy = e.clientY - startY;
-      const maxLeft = Math.max(0, window.innerWidth - 60);
-      const maxTop = Math.max(0, window.innerHeight - 40);
+      const maxLeft = Math.max(0, window.innerWidth - panel.offsetWidth);
+      const maxTop = Math.max(0, window.innerHeight - panel.offsetHeight);
       panel.style.left = Math.min(Math.max(0, startLeft + dx), maxLeft) + 'px';
       panel.style.top = Math.min(Math.max(0, startTop + dy), maxTop) + 'px';
     });
@@ -8694,91 +8973,2124 @@
     });
   }
 
-  // Standalone panel — doesn't need a prior "Проверка" file-drop scan.
-  // Triggered from the floating button injected by injectBulkOpsButton()
-  // (present on any audios page). Scans the page itself the moment it opens.
-  let _bulkOpsCancelled = false;
-  async function openBulkOpsPanel() {
-    const oldPanel = document.getElementById('vmu-bulkops-panel');
-    oldPanel?._vmuCleanup?.();
-    oldPanel?.remove();
-    _bulkOpsCancelled = false;
-
-    const panel = document.createElement('div');
-    panel.id = 'vmu-bulkops-panel';
-    panel.className = 'vmu-bulkops-panel';
-    panel.innerHTML = `
-      <div class="vmu-bulkops-head">
-        <span class="vmu-bulkops-title">Массовые операции</span>
-        <button type="button" class="vmu-check-close" id="vmu-bulkops-close" title="Закрыть">${ICON_CLOSE}</button>
-      </div>
-      <div class="vmu-bulkops-body">
-        <div class="vmu-bulkops-scan-status">Сканируем страницу…</div>
-      </div>
-    `;
-    document.body.appendChild(panel);
-    panel.querySelector('#vmu-bulkops-close').addEventListener('click', () => {
-      _bulkOpsCancelled = true;
-      panel._vmuCleanup?.();
-      panel.remove();
+  function readBulkDom(job, signal, onProgress) {
+    signal.throwIfAborted();
+    return new Promise((resolve, reject) => {
+      const port = chrome.runtime.connect({ name: 'vmu-bulk-dom' });
+      let done = false;
+      const finish = (callback, value) => {
+        if (done) return;
+        done = true;
+        clearInterval(heartbeat);
+        signal.removeEventListener('abort', abort);
+        try { port.disconnect(); } catch {}
+        callback(value);
+      };
+      const abort = () => finish(reject, signal.reason);
+      // MV3 can suspend the broker while VK is loading and the port is idle.
+      const heartbeat = setInterval(() => {
+        try { port.postMessage({ type: 'heartbeat' }); }
+        catch (error) { finish(reject, error); }
+      }, 12000);
+      port.onDisconnect.addListener(() => finish(reject,
+        new Error(chrome.runtime.lastError?.message || 'Фоновое чтение прервалось')));
+      port.onMessage.addListener(message => {
+        if (!done && message.type === 'progress') onProgress?.(message.count, message.expected, message.batch, message.waiting);
+        if (message.type === 'done') {
+          if (message.ok) finish(resolve, message);
+          else finish(reject, new Error(message.error || 'ВК не показал список'));
+        }
+      });
+      signal.addEventListener('abort', abort, { once: true });
+      try { port.postMessage(job); }
+      catch (error) { finish(reject, error); }
     });
-    makePanelDraggable(panel, panel.querySelector('.vmu-bulkops-head'));
-
-    const bodyEl = panel.querySelector('.vmu-bulkops-body');
-    const statusEl = panel.querySelector('.vmu-bulkops-scan-status');
-    // Always the whole page here, regardless of the "Проверка" full-page
-    // setting — a bulk operation that silently only considered the first 100
-    // of e.g. 983 tracks looks exactly like "didn't process all the tracks".
-    const pageMap = await harvestPageTracks(n => {
-      if (statusEl.isConnected) statusEl.textContent = `Сканируем страницу… (${n})`;
-    }, null);
-    if (_bulkOpsCancelled) return;
-
-    const pageTracks = [...pageMap.values()];
-    bodyEl.innerHTML = `<div class="vmu-bulkops-scan-status">Треков на странице: ${pageTracks.length}</div>`;
-    buildDupesCleanupSection(bodyEl, pageTracks, panel);
-    buildBulkOpsSection(bodyEl, { pageTracks, entries: [] });
   }
 
-  // Small floating "are you sure" popup anchored under the mass-ops button —
-  // the panel it opens can rename or delete a lot of tracks in one go, so a
-  // stray click on the button shouldn't drop straight into it. Custom-styled
-  // (not native confirm(), same reasoning as vmuConfirmBulkAction) so it
-  // looks like part of the extension instead of a browser dialog.
-  function vmuConfirmMassOpsLaunch(anchorBtn) {
-    return new Promise(resolve => {
-      document.getElementById('vmu-massop-confirm')?.remove();
-      const rect = anchorBtn.getBoundingClientRect();
-      const pop = document.createElement('div');
-      pop.id = 'vmu-massop-confirm';
-      pop.className = 'vmu-massop-confirm';
-      pop.style.top = `${rect.bottom + 8}px`;
-      pop.style.right = `${Math.max(8, window.innerWidth - rect.right)}px`;
-      pop.innerHTML = `
-        <div class="vmu-massop-confirm-msg">Открыть массовые операции? Там можно разом переименовать или удалить много треков.</div>
-        <div class="vmu-massop-confirm-actions">
-          <button type="button" class="vmu-massop-confirm-no">Отмена</button>
-          <button type="button" class="vmu-massop-confirm-yes">Да, открыть</button>
-        </div>
-      `;
-      document.body.appendChild(pop);
+  function bulkTrackRows(root) {
+    const modern = [...root.querySelectorAll('[data-testid$="MusicTrackRow"]')];
+    return modern.length ? modern : [...root.querySelectorAll('.audio_row[data-full-id], [class*="vkitAudioRow__root"][data-audio-id]')];
+  }
 
-      const cleanup = ok => {
-        document.removeEventListener('mousedown', onOutside, true);
-        document.removeEventListener('keydown', onKey, true);
-        pop.remove();
-        resolve(ok);
-      };
-      const onOutside = e => {
-        if (pop.contains(e.target) || e.target === anchorBtn) return;
-        cleanup(false);
-      };
-      const onKey = e => { if (e.key === 'Escape') cleanup(false); };
-      pop.querySelector('.vmu-massop-confirm-yes').addEventListener('click', () => cleanup(true));
-      pop.querySelector('.vmu-massop-confirm-no').addEventListener('click', () => cleanup(false));
-      document.addEventListener('mousedown', onOutside, true);
-      document.addEventListener('keydown', onKey, true);
+  function bulkTrackFromRow(row) {
+    const data = getTrackDataFromRow(row);
+    const id = row.dataset.audioId || data?.id || row.dataset.fullId;
+    const title = row.querySelector('a[href^="/audio"]:not([href^="/audio?"]), .audio_row__title_inner')?.textContent.trim() || data?.title;
+    const artist = row.querySelector('a[href^="/audio?performer"], .audio_row__performers')?.textContent.trim() || data?.artist;
+    if (!id || (!title && !artist)) return null;
+    const time = row.querySelector('[data-testid*="Duration" i], .audio_row__duration')?.textContent.trim() ||
+      row.innerText?.trim().match(/(?:^|\s)(\d+(?::\d{2}){1,2})$/)?.[1];
+    const displayed = time && /^\d+(?::\d{2}){1,2}$/.test(time)
+      ? time.split(':').reduce((total, value) => total * 60 + Number(value), 0)
+      : null;
+    const raw = Number(data?.duration) || 0;
+    // These community uploads can show milliseconds as seconds in VK itself.
+    const duration = raw > 1000 && row.matches('[data-testid$="MusicTrackRow"]') &&
+      (displayed == null || displayed === raw) ? Math.round(raw / 1000) : displayed ?? raw;
+    return { id, title: title || '', artist: artist || '', isBlocked: !!data?.isBlocked, duration };
+  }
+
+  function appendBulkViewport(previous, visible) {
+    if (!previous.length || !visible.length) return visible.length ? visible : previous;
+    const same = (a, b) => a.id === b.id && a.title === b.title && a.artist === b.artist;
+    if (visible.slice(0, previous.length).every((row, i) => same(row, previous[i]))) {
+      return visible.length >= previous.length ? visible : previous;
+    }
+    // A virtualized list may swap its viewport instead of extending the DOM.
+    // Overlap the ordered tails, keeping duplicate entries inside each view.
+    for (let overlap = Math.min(previous.length, visible.length); overlap > 0; overlap--) {
+      const start = previous.length - overlap;
+      if (visible.slice(0, overlap).every((row, i) => same(row, previous[start + i]))) {
+        return previous.concat(visible.slice(overlap));
+      }
+    }
+    return previous.concat(visible);
+  }
+
+  async function scanBulkDomOnPage({ kind, ownerId, playlistId, expected }, signal, progress, wakeScroll) {
+    restoreVkTestIds(true);
+    const isCatalog = kind === 'catalog';
+    const isLibrary = kind === 'library';
+    const workspace = () => {
+      if (isCatalog) return document.querySelector('#spa_layout_content') || document.body;
+      if (isLibrary) {
+        const section = getPageScanRoot();
+        return section === document ? null : section;
+      }
+      const main = document.querySelector('#spa_layout_content');
+      const list = main?.querySelector('[audiolistitems-list], [data-testid="audiolistitems-list"], [data-testid="MusicPlaylistTracks_Items"]');
+      return list?.closest('section') || getPlaylistPageView()?.body ||
+        main?.querySelector('[data-audio-id]')?.closest('section') || main;
+    };
+    const rowSelector = isCatalog ? '[data-testid="MusicPlaylistItem_Cell"]' : VMU_MODAL_ROW_SEL;
+    const hasRows = () => {
+      const root = workspace();
+      return root && (isLibrary ? bulkTrackRows(root).length : root.querySelector(rowSelector));
+    };
+    const emptyPlaylist = () => !isCatalog && !isLibrary &&
+      /здесь пока нет аудиозаписей|пустой плейлист|в плейлисте нет (?:треков|аудиозаписей)/i.test(workspace()?.textContent || '');
+    for (let attempt = 0; attempt < 30 && !hasRows() && !emptyPlaylist(); attempt++) {
+      signal.throwIfAborted();
+      restoreVkTestIds(true);
+      if (!hasRows()) await sleep(400);
+    }
+    signal.throwIfAborted();
+    if (isCatalog && location.pathname.startsWith('/audios')) {
+      const link = findSectionShowAll('Плейлисты');
+      if (link) {
+        link.click();
+        for (let attempt = 0; attempt < 30; attempt++) {
+          signal.throwIfAborted();
+          restoreVkTestIds(true);
+          if (!location.pathname.startsWith('/audios') && workspace()?.querySelector('[data-testid="MusicPlaylistItem_Cell"]')) break;
+          await sleep(200);
+        }
+      }
+    }
+    if (!isCatalog && !isLibrary) {
+      const pathname = location.pathname.replace(/\/$/, '');
+      const target = '/music/playlist/' + ownerId + '_' + playlistId;
+      if (pathname !== target && !pathname.startsWith(target + '_')) {
+        throw new Error('ВК открыл другую страницу вместо плейлиста.');
+      }
+      const preview = workspace();
+      const expand = preview && bulkActionButton(preview, 'Показать все') ||
+        preview && bulkActionButton(preview, 'Показать всё');
+      if (expand) {
+        expand.click();
+        await waitBulkUi(() => {
+          signal.throwIfAborted();
+          return !expand.isConnected || !expand.checkVisibility();
+        }, 'ВК не раскрыл полный треклист.');
+      } else await revealPlaylistPageList();
+    }
+
+    let root = workspace();
+    if (!root) {
+      if (expected === 0 && !isLibrary && emptyPlaylist()) return { tracks: [], expected, complete: true };
+      if (isLibrary && getPageTrackCount() === 0) return { tracks: [], expected: 0, complete: true };
+      throw new Error('ВК не показал список треков.');
+    }
+    if (isLibrary) expected = getPageTrackCount() ?? expected;
+    else if (!isCatalog) expected = getPlaylistTotalFromModal(root) ?? expected;
+    const rows = () => isCatalog ? [...root.querySelectorAll(rowSelector)] : bulkTrackRows(root);
+    const cart = new Map();
+    const libraryById = new Map();
+    const readRows = new WeakMap();
+    let tracks = [];
+    let stable = 0;
+    let lastSize = -1;
+    let previousTail;
+    let pendingPageTail;
+    let endReason = 'ВК перестал добавлять строки';
+
+    let scrollScope;
+    try {
+      const stableLimit = isLibrary ? 35 : expected != null ? 20 : 10;
+      for (let attempt = 0; attempt < Math.max(240, Math.ceil((expected || 0) / 10) + 25) && stable < stableLimit; attempt++) {
+        signal.throwIfAborted();
+        restoreVkTestIds(true);
+        if (!root.isConnected) {
+          root = workspace();
+          if (!root) { await sleep(350); continue; }
+        }
+        let mounted = rows();
+        if (isCatalog) {
+          for (const card of mounted) {
+            const id = card.dataset.id;
+            if (String(id || '').split('_')[0] !== String(ownerId) || cart.has(id)) continue;
+            const rawTitle = card.querySelector('[data-testid="MusicPlaylistItem_Title"]')?.textContent.trim();
+            if (!rawTitle) continue;
+            const counter = plcCellCounters(card)[0]?.value;
+            const href = card.querySelector('a[href^="/music/playlist/"]')?.pathname;
+            const accessHash = href?.match(/^\/music\/playlist\/-?\d+_\d+_([\w-]+)/)?.[1];
+            cart.set(id, { id, title: rawTitle, count: counter?.approximate ? null : counter?.count || null, accessHash });
+          }
+        } else {
+          const needsMark = mounted.some(row => !row.hasAttribute('data-vmu-track') &&
+            (!isLibrary || !row.hasAttribute('data-full-id')));
+          if (needsMark) {
+            await waitForMarkRows(1000);
+            signal.throwIfAborted();
+            mounted = rows();
+          }
+          const viewport = [];
+          for (const row of mounted) {
+            const identity = row.dataset.vmuTrack || row.dataset.audioId || row.dataset.fullId;
+            const cached = readRows.get(row);
+            const track = cached?.identity === identity && cached?.track ? cached.track : bulkTrackFromRow(row);
+            if (!track) continue;
+            if (identity && cached?.track !== track) readRows.set(row, { identity, track });
+            viewport.push(track);
+          }
+          if (isLibrary) {
+            for (const track of viewport) libraryById.set(track.id, track);
+            if (libraryById.size !== tracks.length) tracks = [...libraryById.values()];
+          } else {
+            tracks = appendBulkViewport(tracks, viewport);
+          }
+        }
+        const size = isCatalog ? cart.size : tracks.length;
+        if (size !== lastSize || stable === 3) {
+          const start = Math.max(0, lastSize);
+          progress(size, expected, isCatalog ? [...cart.values()].slice(start) : tracks.slice(start), stable === 3 && size === lastSize);
+        }
+        stable = size === lastSize ? stable + 1 : 0;
+        lastSize = size;
+        if (expected != null && size >= expected) break;
+        const tail = mounted.at(-1);
+        if (!tail) break;
+        const waitForNextRows = () => new Promise(resolve => {
+          const finish = () => {
+            clearTimeout(timer);
+            observer.disconnect();
+            signal.removeEventListener('abort', finish);
+            resolve();
+          };
+          const observer = new MutationObserver(records => {
+            const current = rows();
+            // Virtualized lists can reuse the same row nodes. Wake the
+            // reader when their contents change, not only their count/tail.
+            const rowChanged = records.some(record => {
+              const element = record.target.nodeType === Node.ELEMENT_NODE
+                ? record.target : record.target.parentElement;
+              return element?.closest(rowSelector);
+            });
+            if (current.length !== mounted.length || current.at(-1) !== tail || rowChanged) finish();
+          });
+          const timer = setTimeout(finish, stable && isLibrary ? 1500 : stable ? 1000 : 600);
+          signal.addEventListener('abort', finish, { once: true });
+          observer.observe(root, {
+            subtree: true, childList: true, characterData: true, attributes: true,
+            attributeFilter: ['data-audio-id', 'data-full-id', 'data-id', 'data-vmu-track'],
+          });
+        });
+        const section = isCatalog ? root : tail.closest('section') || root.parentElement || root;
+        if (scrollScope !== section) {
+          scrollScope?.removeAttribute('data-vmu-bulk-scope');
+          section.setAttribute('data-vmu-bulk-scope', '');
+          scrollScope = section;
+        }
+        if (stable % 3 === 1 && mounted.length > 1) {
+          mounted[Math.max(0, mounted.length - 30)].scrollIntoView({ block: 'start', behavior: 'instant' });
+          await sleep(240);
+        }
+        signal.throwIfAborted();
+        const nextRows = waitForNextRows();
+        tail.scrollIntoView({ block: 'end', behavior: 'instant' });
+        if (!isLibrary || stable === 0 || stable % 3 === 2) {
+          window.scrollTo({ top: document.scrollingElement?.scrollHeight ?? document.body.scrollHeight, behavior: 'instant' });
+        }
+        previousTail?.removeAttribute('data-vmu-bulk-tail');
+        tail.setAttribute('data-vmu-bulk-tail', '');
+        previousTail = tail;
+        if (isLibrary || isCatalog) {
+          // The page-world helper can wake VK's DOM loader when Chrome
+          // suppresses intersection events in an inactive tab.
+          if (!pendingPageTail && (stable === 0 || stable === 1 || stable % 3 === 0)) {
+            pendingPageTail = pageCall('VMU_BULK_DOM_TAIL', 'VMU_BULK_DOM_TAIL_DONE',
+              { reqId: crypto.randomUUID(), attempt: Math.floor(stable / 3) }, 1000, 'reqId', signal)
+              .catch(() => null).finally(() => { pendingPageTail = null; });
+          }
+          if (isLibrary && stable > 0 && stable % 3 === 1) {
+            const rect = tail.getBoundingClientRect();
+            await wakeScroll?.(
+              Math.max(1, Math.min(innerWidth - 2, rect.left + rect.width / 2)),
+              Math.max(1, Math.min(innerHeight - 2, rect.top - 40)),
+            );
+          }
+        } else if ((document.hidden && stable <= 1) || (stable > 0 && stable % 3 === 0)) {
+          const result = await pageCall('VMU_BULK_DOM_TAIL', 'VMU_BULK_DOM_TAIL_DONE',
+            { reqId: crypto.randomUUID(), attempt: Math.floor(stable / 3) }, 1000, 'reqId', signal).catch(() => null);
+          if (!result?.triggered && kind === 'playlist') await requestPlaylistTailLoad();
+        }
+        await nextRows;
+      }
+      if (stable < stableLimit) endReason = 'Достигнут предел попыток прокрутки';
+    } finally {
+      previousTail?.removeAttribute('data-vmu-bulk-tail');
+      scrollScope?.removeAttribute('data-vmu-bulk-scope');
+    }
+    if (!isCatalog && !tracks.length && !(isLibrary ? expected === 0 : emptyPlaylist())) {
+      throw new Error('ВК не показал строки треклиста.');
+    }
+    if (isCatalog && expected > 0 && !cart.size) {
+      throw new Error('ВК не показал плейлисты сообщества.');
+    }
+    if (expected != null && tracks.length > expected) endReason = 'Счётчик ВК меньше прочитанного списка';
+    const total = expected ?? (emptyPlaylist() ? 0 : null);
+    return isCatalog ? { items: [...cart.values()], expected } : {
+      tracks, expected: total,
+      complete: total != null && tracks.length === total,
+      endReason: total != null && tracks.length === total ? '' : endReason,
+    };
+  }
+
+  if (location.hash === '#vmu-dom-scan') {
+    chrome.runtime.onMessage.addListener((message, _sender, reply) => {
+      if (message?.type === 'VMU_BULK_DOM_READY') reply({ ok: true });
     });
+    chrome.runtime.onConnect.addListener(port => {
+      if (port.name !== 'vmu-bulk-dom-worker') return;
+      const controller = new AbortController();
+      port.onDisconnect.addListener(() => controller.abort());
+      const wakeScroll = (x, y) => new Promise(resolve => {
+        const id = crypto.randomUUID();
+        const finish = () => {
+          clearTimeout(timer);
+          port.onMessage.removeListener(receive);
+          controller.signal.removeEventListener('abort', finish);
+          resolve();
+        };
+        const receive = message => { if (message.type === 'scroll-ready' && message.id === id) finish(); };
+        const timer = setTimeout(finish, 2000);
+        port.onMessage.addListener(receive);
+        controller.signal.addEventListener('abort', finish, { once: true });
+        try { port.postMessage({ type: 'wake-scroll', id, x, y }); }
+        catch { finish(); }
+      });
+      port.onMessage.addListener(job => {
+        if (!job.kind || controller.signal.aborted) return;
+        const post = result => { if (!controller.signal.aborted) port.postMessage(result); };
+        scanBulkDomOnPage(job, controller.signal, (count, expected, batch, waiting) => post({ type: 'progress', count, expected, batch, waiting }), wakeScroll)
+          .then(result => post({ type: 'done', ok: true, ...result }))
+          .catch(error => post({ type: 'done', ok: false, error: error.message }));
+      });
+    });
+  }
+
+  function serializeBulkTracklist(tracks, withIds = false) {
+    const clean = value => String(value || '').replace(/\s*[\r\n]+\s*/g, ' ').trim();
+    return tracks.map(track => {
+      const label = [clean(track.artist), clean(track.title) || 'Без названия'].filter(Boolean).join(' — ');
+      return withIds && /^-?\d+_\d+$/.test(track.id || '') ? label + '\t[id:' + track.id + ']' : label;
+    }).join('\n');
+  }
+
+  function buildBulkMembership(library, playlists) {
+    const tracks = new Map();
+    const membership = new Map();
+    for (const track of library) if (track.id) tracks.set(track.id, track);
+    for (const playlist of playlists) {
+      const rows = (playlist.preview?.length || 0) > (playlist.tracks?.length || 0) ? playlist.preview : playlist.tracks || [];
+      for (const [index, track] of rows.entries()) {
+        if (!track.id) continue;
+        if (!tracks.has(track.id)) tracks.set(track.id, track);
+        if (!membership.has(track.id)) membership.set(track.id, new Map());
+        const places = membership.get(track.id);
+        if (!places.has(playlist.id)) places.set(playlist.id, { playlist, positions: [] });
+        places.get(playlist.id).positions.push(index + 1);
+      }
+    }
+    return { tracks, membership };
+  }
+
+  function compareBulkTracklist(text, library, playlists, catalogComplete) {
+    const { tracks, membership } = buildBulkMembership(library, playlists);
+    const byName = new Map();
+    const key = value => value.normalize('NFC').trim().toLocaleLowerCase('ru').replace(/\s+/g, ' ')
+      .replace(/\s+[-–—]\s+/, ' — ');
+    for (const track of tracks.values()) {
+      const label = key(serializeBulkTracklist([track]));
+      if (!byName.has(label)) byName.set(label, []);
+      byName.get(label).push(track);
+    }
+    const complete = catalogComplete && playlists.every(playlist => playlist.scanComplete);
+    const result = [];
+    for (const raw of text.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line) continue;
+      const id = line.match(/\[id:(-?\d+_\d+)\]$/i)?.[1] ||
+        line.match(/^(?:https?:\/\/(?:vk\.ru|vk\.com)\/audio)?(-?\d+_\d+)(?:_[\w-]+)?$/i)?.[1];
+      const candidates = id ? [] : byName.get(key(line)) || [];
+      if (!id && candidates.length !== 1) {
+        result.push(line + ' → ' + (candidates.length ? 'неоднозначно · ' + candidates.map(track => track.id).join(', ')
+          : 'нет точного совпадения в сохранённых данных'));
+        continue;
+      }
+      const trackId = id || candidates[0].id;
+      const places = [...(membership.get(trackId)?.values() || [])];
+      result.push(line + ' → ' + (places.length ? places.map(({ playlist, positions }) =>
+        playlist.title + ' [' + playlist.id + '], позиции ' + positions.join(', ')).join(' · ')
+        : complete ? 'в прочитанных плейлистах не найден' : 'нет в собранных данных · каталог прочитан частично') +
+        (!id ? ' · совпадение по тексту: ' + trackId : ''));
+    }
+    return result.join('\n');
+  }
+
+  const bulkActionButton = (root, label) => [...root.querySelectorAll('button, [role="button"]')]
+    .filter(button => button.checkVisibility())
+    .find(button => [button.textContent, button.getAttribute('aria-label'), button.title]
+      .some(value => value?.replace(/\s+/g, ' ').trim() === label));
+
+  async function waitBulkUi(read, message, timeout = 7000) {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      const result = read();
+      if (result) return result;
+      await sleep(100);
+    }
+    throw new Error(message);
+  }
+
+  function setBulkField(field, value) {
+    const prototype = field instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(prototype, 'value').set.call(field, value);
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    field.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  function closeBulkNativeEditor(box) {
+    (box.querySelector('.box_x_button, ._box_x_button, .popup_box_close, [aria-label="Закрыть"]') ||
+      bulkActionButton(box, 'Закрыть'))?.click();
+  }
+
+  async function returnBulkCatalog(ownerId) {
+    const path = '/audios' + ownerId;
+    if (location.pathname === path) return;
+    if (!location.pathname.startsWith('/music/playlist/' + ownerId + '_')) {
+      throw new Error('Открыт другой раздел ВК');
+    }
+    await pageCall('VMU_RETURN_TO_AUDIO_CATALOG', 'VMU_RETURN_TO_AUDIO_CATALOG_DONE',
+      { ownerId, reqId: crypto.randomUUID() }, 10000, 'reqId');
+    await waitBulkUi(() => location.pathname === path && getToolbarAnchor(), 'Не удалось вернуться к каталогу');
+  }
+
+  async function discardBulkNativeEditor(box) {
+    const visible = () => [...document.querySelectorAll('.popup_box_container, [role="dialog"]')]
+      .filter(node => node.checkVisibility());
+    const before = new Set(visible());
+    closeBulkNativeEditor(box);
+    await sleep(200);
+    const warning = visible().find(node => !before.has(node) &&
+      /изменения будут потеряны/i.test(node.textContent) && bulkActionButton(node, 'Выйти'));
+    if (warning) bulkActionButton(warning, 'Выйти').click();
+  }
+
+  async function findBulkTrackAction(track, label) {
+    const row = await scrollPageToTrackId(track.id);
+    if (!row) throw new Error('Запись не найдена в общей ленте');
+    const target = row.querySelector('[data-audio-id]') || row;
+    target.scrollIntoView({ block: 'center' });
+    const hoverTarget = target.querySelector('a[href^="/audio-"]') || target;
+    hoverTarget.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+    hoverTarget.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    hoverTarget.focus({ preventScroll: true });
+    return waitBulkUi(() => bulkActionButton(target, label), 'ВК не показал действие «' + label + '»', 2500);
+  }
+
+  async function openBulkTrackEditor(track) {
+    if (document.querySelector('#audio-editing-title-input')?.checkVisibility()) {
+      throw new Error('В ВК уже открыт редактор трека');
+    }
+    const button = await findBulkTrackAction(track, 'Редактировать трек');
+    button.click();
+    return waitBulkUi(() => {
+      const field = document.querySelector('#audio-editing-title-input');
+      return field?.checkVisibility() && field.closest('[role="dialog"]');
+    }, 'Редактор трека не открылся');
+  }
+
+  async function removeBulkCommunityTrack(track, ownerId, preview) {
+    if (location.pathname !== '/audios' + ownerId || !track.id.startsWith(ownerId + '_')) {
+      throw new Error('Запись не принадлежит открытой музыке сообщества');
+    }
+    const button = await findBulkTrackAction(track, 'Удалить из музыки сообщества');
+    if (!preview) return;
+    const row = button.closest('[data-audio-id], [data-full-id], [data-testid$="MusicTrackRow"]');
+    if (!row || bulkTrackFromRow(row)?.title !== track.title || bulkTrackFromRow(row)?.artist !== track.artist) {
+      return 'Пропуск · запись изменилась после предпросмотра';
+    }
+    const dialogs = () => [...document.querySelectorAll('[role="dialog"], .popup_box_container')]
+      .filter(node => node.checkVisibility());
+    const before = new Set(dialogs());
+    const count = getPageTrackCount();
+    button.click();
+    try {
+      return await waitBulkUi(() => {
+        const confirmation = dialogs().find(node => !before.has(node) &&
+          /удал(?:ить|ение).*аудиозапис|удал(?:ить|ение).*музык/i.test(node.textContent.replace(/\s+/g, ' ')));
+        if (confirmation && !confirmation.dataset.vmuBulkConfirmed) {
+          const remove = bulkActionButton(confirmation, 'Удалить');
+          if (remove) {
+            confirmation.dataset.vmuBulkConfirmed = 'true';
+            remove.click();
+          }
+        }
+        const after = getPageTrackCount();
+        const restoredControl = row.isConnected && bulkActionButton(row, 'Восстановить');
+        return (restoredControl || (!row.isConnected && count != null && after === count - 1)) && 'Применено';
+      }, 'ВК не подтвердил удаление записи из общей ленты');
+    } catch (error) {
+      return 'Не подтверждено · ' + error.message;
+    }
+  }
+
+  async function openBulkPlaylistEditor(playlist) {
+    if (getEditPlaylistBox()) throw new Error('В ВК уже открыт редактор плейлиста');
+    const [ownerId, playlistId] = playlist.id.split('_');
+    lastEditPlaylistIds = null;
+    const response = await pageCall('VKD_OPEN_PLAYLIST_EDITOR', 'VKD_PLAYLIST_EDITOR_OPENED', {
+      ownerId, playlistId, reqId: crypto.randomUUID(), allowStandalone: true,
+    }, 25000, 'reqId');
+    const box = getEditPlaylistBox();
+    if (!box || response?.error || response?.unavailable) throw new Error('Редактор плейлиста не открылся');
+    const ids = lastEditPlaylistIds;
+    if (ids && (String(ids.ownerId) !== ownerId || String(ids.playlistId) !== playlistId)) {
+      closeBulkNativeEditor(box);
+      throw new Error('ВК открыл другой плейлист');
+    }
+    return box;
+  }
+
+  function bulkEditorFields(box, playlist) {
+    return playlist ? {
+      title: box.querySelector('#ape_pl_name'),
+      second: box.querySelector('#ape_pl_description'),
+      hidden: box.querySelector('.ape_discover_checkbox[role="checkbox"]'),
+    } : {
+      title: box.querySelector('#audio-editing-title-input'),
+      second: box.querySelector('#audio-editing-artist-input'),
+      hidden: box.querySelector('input[type="checkbox"]'),
+      genre: box.querySelector('input[role="combobox"]'),
+    };
+  }
+
+  function bulkFieldValue(field, key) {
+    if (!field) throw new Error('Поле недоступно в редакторе ВК');
+    if (key === 'hidden') return field instanceof HTMLInputElement ? field.checked : field.getAttribute('aria-checked') === 'true';
+    return field.value;
+  }
+
+  async function bulkGenreOptions(field) {
+    field.click();
+    const options = await waitBulkUi(() => {
+      const list = document.getElementById(field.getAttribute('aria-controls'));
+      const items = [...(list?.querySelectorAll('[role="option"]') || [])];
+      return items.length && items;
+    }, 'ВК не показал список жанров');
+    return options;
+  }
+
+  async function inspectBulkFields(item, playlist, rules, preview) {
+    const open = playlist ? openBulkPlaylistEditor : openBulkTrackEditor;
+    let box = await open(item);
+    try {
+      let fields = bulkEditorFields(box, playlist);
+      const keys = Object.keys(rules);
+      const before = Object.fromEntries(keys.map(key => [key, bulkFieldValue(fields[key], key)]));
+      if (!preview) {
+        const after = Object.fromEntries(keys.map(key => [key, rules[key](before[key])]));
+        for (const key of keys) {
+          const field = fields[key];
+          if (typeof after[key] === 'string' &&
+            ((!playlist || key === 'title') && !after[key].trim() ||
+            field.maxLength >= 0 && after[key].length > field.maxLength)) {
+            throw new Error('Пустое значение или превышена допустимая длина');
+          }
+        }
+        return { before, after };
+      }
+      if (keys.every(key => before[key] === preview.after[key])) return 'Уже совпадает';
+      if (keys.some(key => before[key] !== preview.before[key])) return 'Пропуск · поля изменились после предпросмотра';
+      for (const key of keys) {
+        if (before[key] === preview.after[key]) continue;
+        const field = fields[key];
+        if (key === 'hidden') field.click();
+        else if (key === 'genre') {
+          const options = await bulkGenreOptions(field);
+          const option = options.find(node => node.textContent.trim() === preview.after.genre);
+          if (!option) throw new Error('Жанр исчез из списка ВК');
+          option.click();
+        } else setBulkField(field, preview.after[key]);
+      }
+      if (keys.some(key => bulkFieldValue(fields[key], key) !== preview.after[key])) {
+        throw new Error('Штатный редактор не принял новые значения');
+      }
+      const save = playlist ? findEditPlaylistSaveBtn(box) : bulkActionButton(box, 'Сохранить');
+      if (!save || save.disabled || save.getAttribute('aria-disabled') === 'true') {
+        throw new Error('Кнопка сохранения недоступна');
+      }
+      save.click();
+      try {
+        await waitBulkUi(() => !box.isConnected || !box.checkVisibility(), 'Редактор не закрылся', 15000);
+        box = await open(item);
+        fields = bulkEditorFields(box, playlist);
+        if (keys.every(key => bulkFieldValue(fields[key], key) === preview.after[key])) return 'Применено';
+      } catch (error) {
+        return 'Не подтверждено · ' + error.message;
+      }
+      return 'Не подтверждено · значения после сохранения отличаются';
+    } finally {
+      if (box.isConnected && box.checkVisibility()) await discardBulkNativeEditor(box);
+    }
+  }
+
+  function bulkPlaylistRows(box) {
+    return [...box.querySelectorAll('._ape_audio_item')].map(row => ({
+      row,
+      id: row.querySelector('[data-full-id]')?.getAttribute('data-full-id'),
+      selected: row.classList.contains('ape_selected'),
+    })).filter(item => item.id && !item.row.closest('._ape_item_global_results'));
+  }
+
+  async function pickBulkTracks(box, tracks) {
+    const add = bulkActionButton(box, 'Добавить аудиозаписи');
+    if (!add) throw new Error('Добавление записей недоступно');
+    add.click();
+    await waitBulkUi(() => !add.checkVisibility() && bulkPlaylistRows(box).length,
+      'ВК не открыл выбор треков');
+    const wanted = new Set(tracks.map(track => track.id));
+    let items = bulkPlaylistRows(box);
+    const firstMissing = () => {
+      const mounted = new Set(items.map(item => item.id));
+      return tracks.find(track => !mounted.has(track.id));
+    };
+    for (let missing = firstMissing(); missing; missing = firstMissing()) {
+      let scroller = items[0]?.row.parentElement;
+      while (scroller && scroller !== box && scroller.scrollHeight <= scroller.clientHeight + 10) {
+        scroller = scroller.parentElement;
+      }
+      if (!scroller || scroller === box) throw new Error('ВК не показал трек «' + missing.title + '»');
+      scroller.scrollTop = scroller.scrollHeight;
+      scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
+      const before = items.length;
+      items = await waitBulkUi(() => {
+        if (!box.isConnected || !box.checkVisibility()) throw new Error('Редактор закрыт');
+        const next = bulkPlaylistRows(box);
+        return next.length > before && next;
+      }, 'ВК не показал трек «' + missing.title + '»', 2200);
+    }
+    const byId = new Map(items.filter(item => wanted.has(item.id)).map(item => [item.id, item]));
+    for (const track of tracks) {
+      const item = byId.get(track.id);
+      if (!item?.row.isConnected) throw new Error('ВК скрыл строку нужного трека');
+      if (item.row.classList.contains('ape_selected')) continue;
+      const check = item.row.querySelector('.ape_check');
+      if (!check) throw new Error('ВК не дал выбрать запись');
+      check.click();
+      if (!item.row.classList.contains('ape_selected')) throw new Error('ВК не отметил выбранный трек');
+    }
+  }
+
+  async function bulkPlaylistMembership(box, expected = 0) {
+    const list = box.querySelector('._ape_item_list');
+    if (!list) throw new Error('ВК не показал состав плейлиста');
+    let previous = -1;
+    for (let i = 0; i < 40; i++) {
+      const rows = bulkPlaylistRows(box);
+      if (rows.length >= expected) return rows;
+      const height = list.scrollHeight;
+      list.scrollTop = height;
+      list.dispatchEvent(new Event('scroll', { bubbles: true }));
+      await sleep(250);
+      if (previous === height && i % 5 === 4) break;
+      previous = height;
+    }
+    throw new Error('ВК не показал полный состав плейлиста');
+  }
+
+  async function changeBulkPlaylistMembership(playlist, changes, original) {
+    let box = await openBulkPlaylistEditor(playlist);
+    try {
+      const rows = await bulkPlaylistMembership(box, original.length);
+      const current = rows.filter(item => item.selected).map(item => item.id);
+      const desired = original.filter(id => !changes.remove.includes(id)).concat(changes.add.map(track => track.id));
+      if (JSON.stringify(current) === JSON.stringify(desired)) return 'Уже совпадает';
+      if (JSON.stringify(current) !== JSON.stringify(original)) return 'Пропуск · состав изменился после предпросмотра';
+      for (const id of changes.remove) {
+        const item = rows.find(row => row.id === id && row.selected);
+        const check = item?.row.querySelector('.ape_check');
+        if (!check) throw new Error('Запись для исключения недоступна');
+        check.click();
+        if (item.row.classList.contains('ape_selected')) throw new Error('ВК не снял отметку с записи');
+      }
+      if (changes.add.length) await pickBulkTracks(box, changes.add);
+      try {
+        await saveEditPlaylistDialog(box, { coverChanged: false, strictBox: true });
+        box = await openBulkPlaylistEditor(playlist);
+        const saved = (await bulkPlaylistMembership(box, desired.length)).filter(item => item.selected).map(item => item.id);
+        if (saved.length === desired.length && new Set(saved).size === desired.length &&
+          desired.every(id => saved.includes(id))) return 'Применено';
+      } catch (error) {
+        return 'Не подтверждено · ' + error.message;
+      }
+      return 'Не подтверждено · состав отличается от предпросмотра';
+    } finally {
+      if (isEditPlaylistBoxOpen(box)) await discardBulkNativeEditor(box);
+    }
+  }
+
+  async function prepareBulkFieldEditor(item, playlist, rules) {
+    const preview = await inspectBulkFields(item, playlist, rules);
+    const labels = { title: 'Название', second: playlist ? 'Описание' : 'Исполнитель', hidden: 'Скрыть из поиска', genre: 'Жанр' };
+    const format = value => typeof value === 'boolean' ? (value ? 'да' : 'нет') : value || '—';
+    const changes = Object.keys(rules).filter(key => preview.before[key] !== preview.after[key]);
+    return {
+      details: changes.map(key => labels[key] + ' · ' + format(preview.before[key]) + ' → ' + format(preview.after[key])).join('\n'),
+      apply: changes.length ? () => inspectBulkFields(item, playlist, rules, preview) : null,
+    };
+  }
+
+  function bulkTextRule(mode, query, value) {
+    if (mode === 'set') return () => value;
+    if (mode === 'prefix') return text => text.startsWith(value) ? text : value + text;
+    if (mode === 'suffix') return text => text.endsWith(value) ? text : text + value;
+    if (mode === 'brackets') return stripGeniusTranslation;
+    if (!query) throw new Error('Укажите текст для поиска');
+    return text => text.replaceAll(query, () => mode === 'remove' ? '' : value);
+  }
+
+  function bulkUniqueMatches(entries, candidates) {
+    return entries.map(entry => {
+      const title = normalizeNamePart(entry.title);
+      const matching = candidates.filter(track => title && normalizeNamePart(track.title) === title);
+      if (matching.length <= 1) return { entry, matching };
+      const artist = normalizeNamePart(entry.artist);
+      const narrowed = matching.filter(track => artist && normalizeNamePart(track.artist) === artist);
+      return { entry, matching: narrowed.length ? narrowed : matching };
+    });
+  }
+
+  async function createBulkPlaylist(title, description, tracks, ownerId) {
+    if (getVkUserId() !== ownerId || getEditPlaylistBox()) throw new Error('Раздел музыки изменился или открыт редактор');
+    const create = bulkActionButton(document, 'Создать плейлист');
+    if (!create) throw new Error('ВК не показал кнопку создания плейлиста');
+    const cards = () => [...document.querySelectorAll(PL_CELL_SEL)];
+    const before = new Set(cards().map(card => card.getAttribute('data-id')));
+    create.click();
+    let box = await waitBulkUi(getEditPlaylistBox, 'ВК не открыл форму создания');
+    try {
+      const fields = bulkEditorFields(box, true);
+      if (!fields.title || !fields.second || fields.title.value) throw new Error('ВК открыл неожиданный редактор');
+      if (fields.title.maxLength >= 0 && title.length > fields.title.maxLength ||
+        fields.second.maxLength >= 0 && description.length > fields.second.maxLength) {
+        throw new Error('Название или описание превышает лимит ВК');
+      }
+      setBulkField(fields.title, title);
+      setBulkField(fields.second, description);
+      await pickBulkTracks(box, tracks);
+      try {
+        await saveEditPlaylistDialog(box, { coverChanged: false, strictBox: true });
+        const card = await waitBulkUi(() => {
+          const found = cards().filter(cell => {
+            const id = cell.getAttribute('data-id');
+            return id?.startsWith(ownerId + '_') && !before.has(id) && cell.textContent.includes(title);
+          });
+          return found.length === 1 && found[0];
+        }, 'Новая карточка не появилась в каталоге');
+        box = await openBulkPlaylistEditor({ id: card.getAttribute('data-id') });
+        const saved = (await bulkPlaylistMembership(box, tracks.length)).filter(item => item.selected).map(item => item.id);
+        if (saved.length === tracks.length && tracks.every((track, index) => saved[index] === track.id)) return 'Применено';
+        return 'Не подтверждено · состав нового плейлиста отличается';
+      } catch (error) {
+        return 'Не подтверждено · ' + error.message;
+      }
+    } finally {
+      if (isEditPlaylistBoxOpen(box)) await discardBulkNativeEditor(box);
+    }
+  }
+
+  async function prepareBulkSourceJobs(kind, context) {
+    const { tracks, playlists, library, ownerId, value, each, readEntries, completeTracks,
+      addResult, trackLabel, reviewMembership, chooseMatch } = context;
+    async function resolve(entries, candidates, label) {
+      const matches = [];
+      for (const result of bulkUniqueMatches(entries, candidates)) {
+        const name = result.entry.artist + ' — ' + result.entry.title;
+        if (!result.matching.length) {
+          addResult(label, 'Без совпадения · ' + name);
+        } else {
+          const track = result.matching.length === 1 ? result.matching[0]
+            : await chooseMatch(name, result.matching, trackLabel);
+          if (track) matches.push({ entry: result.entry, track });
+          else addResult(label, 'Пропуск · ' + name);
+        }
+      }
+      return matches;
+    }
+    const link = value('genius').trim();
+    if (kind === 'genius') {
+      await each(playlists, item => item.title, async playlist => {
+        const original = completeTracks(playlist);
+        let albumLink = link;
+        if (!albumLink) {
+          const response = await searchGeniusCoverAlbums(playlist.title, matchGeniusCoverAlbums);
+          if (!response?.ok) throw new Error('Укажите ссылку на альбом Genius');
+          albumLink = response.albums[0].url;
+        }
+        const entries = await readEntries(albumLink);
+        const known = new Set(original.map(track => normalizeNamePart(track.title)));
+        const matches = await resolve(entries.filter(entry => !known.has(normalizeNamePart(entry.title))),
+          library, playlist.title);
+        const candidates = [...new Map(matches.map(match => [match.track.id, match.track])).values()];
+        reviewMembership(playlist, original, candidates.map(track => ({ track, label: '+ ' + trackLabel(track) })), 'add');
+      });
+      return;
+    }
+    const entries = await readEntries(link);
+    const matches = entries.length ? await resolve(entries, kind === 'create' ? library : tracks, 'Сопоставление') : [];
+    if (kind === 'create') {
+      const title = value('title').trim();
+      const description = value('description');
+      if (!title) throw new Error('Введите название плейлиста');
+      const chosen = entries.length ? matches.map(match => match.track) : tracks;
+      const unique = [...new Map(chosen.map(track => [track.id, track])).values()];
+      if (!unique.length) throw new Error('Выберите треки или MP3 с совпадениями');
+      if (playlists.some(playlist => playlist.title === title)) throw new Error('У выбранного плейлиста уже есть такое название');
+      addResult(title, [description, ...unique.map(trackLabel)].filter(Boolean).join('\n'),
+        () => createBulkPlaylist(title, description, unique, ownerId));
+    } else {
+      if (!entries.length) throw new Error('Выберите MP3 или укажите ссылку Genius');
+      const matchesByTrack = new Map();
+      for (const match of matches) {
+        if (!matchesByTrack.has(match.track.id)) matchesByTrack.set(match.track.id, []);
+        matchesByTrack.get(match.track.id).push(match);
+      }
+      await each([...matchesByTrack.values()], items => trackLabel(items[0].track), async items => {
+        const { entry, track } = items[0];
+        if (items.length !== 1) throw new Error('Несколько источников для одного трека');
+        const rules = {};
+        if (entry.title) rules.title = previous => preserveBracketTag(previous, entry.title);
+        if (entry.artist) rules.second = () => entry.artist;
+        const preview = await prepareBulkFieldEditor(track, false, rules);
+        addResult(trackLabel(track), preview.details, preview.apply);
+      });
+    }
+  }
+
+  function bulkCoverSource(box) {
+    return box.querySelector('.ape_cover img')?.src ||
+      box.querySelector('.ape_cover [style*="background"]')?.style.backgroundImage || '';
+  }
+
+  async function prepareBulkCover(playlist, preset, file, source, stopped) {
+    let box = await openBulkPlaylistEditor(playlist);
+    let current;
+    let description;
+    let nextDescription;
+    let image = file;
+    try {
+      current = bulkCoverSource(box);
+      description = bulkFieldValue(bulkEditorFields(box, true).second, 'second');
+      nextDescription = description;
+      if (preset) {
+        const branded = await checkPuerritoCover(box, stopped);
+        if (branded === true) return { details: 'Уже оформлен' };
+        if (branded === null || stopped()) throw new Error('Текущая обложка не проверена');
+        const result = await findPuerritoCover(playlist.title, stopped);
+        if (!result?.blob) throw new Error(result?.error || 'Обложка не найдена');
+        image = result.blob;
+        nextDescription = insertPuerritoTag(description);
+      } else if (!image) {
+        const result = await searchGeniusCoverAlbums(playlist.title, matchGeniusCoverAlbums, stopped);
+        if (!result.ok) throw new Error(result.error);
+        const album = result.albums[0];
+        const response = await geniusMsg('VKD_FETCH_IMAGE', { url: album.coverFull || album.cover });
+        if (!response?.ok) throw new Error(response?.error || 'Обложка Genius недоступна');
+        image = await (await fetch(response.dataUrl)).blob();
+      }
+      if (!image?.type.startsWith('image/')) throw new Error('Выберите файл изображения');
+      if (!preset && source.text.trim()) {
+        const url = URL.createObjectURL(image);
+        try {
+          image = await makePerezalitoCover(url, { ...VMU_COVER_DEFAULTS, ...source });
+          if (!image) throw new Error('Не удалось отрисовать текст на обложке');
+        } finally { URL.revokeObjectURL(url); }
+      }
+      const field = bulkEditorFields(box, true).second;
+      if (field.maxLength >= 0 && nextDescription.length > field.maxLength) throw new Error('Тег не помещается в описание');
+    } finally {
+      closeBulkNativeEditor(box);
+    }
+    return {
+      details: [preset ? 'Новая обложка · ПУЭРРИТО' : 'Новая обложка · ' + (file?.name || 'Genius'),
+        nextDescription !== description ? 'Описание · ' + description + ' → ' + nextDescription : ''].filter(Boolean).join('\n'),
+      image,
+      apply: async () => {
+        box = await openBulkPlaylistEditor(playlist);
+        try {
+          const field = bulkEditorFields(box, true).second;
+          if (bulkCoverSource(box) !== current || field?.value !== description) return 'Пропуск · оформление изменилось';
+          if (nextDescription !== description) setBulkField(field, nextDescription);
+          await uploadCoverViaDialog(image);
+          try {
+            await saveEditPlaylistDialog(box, { coverChanged: true, strictBox: true });
+            box = await openBulkPlaylistEditor(playlist);
+            const saved = bulkCoverSource(box);
+            if (saved && saved !== current && bulkEditorFields(box, true).second?.value === nextDescription) return 'Применено';
+          } catch (error) {
+            return 'Не подтверждено · ' + error.message;
+          }
+          return 'Не подтверждено · оформление после сохранения отличается';
+        } finally {
+          if (isEditPlaylistBoxOpen(box)) await discardBulkNativeEditor(box);
+        }
+      },
+    };
+  }
+
+  function openBulkChangePanel(tracks, playlists, library, ownerId, pauseReading, recordOperation) {
+    if (document.querySelector('.vmu-bulk-changes')) return;
+    const panel = document.createElement('dialog');
+    panel.className = 'vmu-bulk-changes vmu-bulk-workflow';
+    panel.setAttribute('aria-labelledby', 'vmu-bulk-change-title');
+    const originPath = location.pathname;
+    const editableTracks = tracks.filter(track => track.id.startsWith(ownerId + '_'));
+    panel.innerHTML = `
+      <form>
+        <header><h2 id="vmu-bulk-change-title">Изменения в музыке</h2><button type="button" class="vmu-bulk-button" data-close>Закрыть</button></header>
+        <ol class="vmu-bulk-steps" aria-label="Этапы обработки">
+          <li data-stage="setup" aria-current="step">Настройка</li>
+          <li data-stage="review">Предпросмотр</li>
+          <li data-stage="result">Результат</li>
+        </ol>
+        <p class="vmu-bulk-targets" data-selection></p>
+        <div class="vmu-bulk-form-fields" data-settings>
+          <label>Операция <select name="operation"></select></label>
+          <div data-options></div>
+        </div>
+        <p class="vmu-bulk-work-status" role="status" data-status></p>
+        <ol class="vmu-bulk-results" data-results></ol>
+        <div class="vmu-bulk-changes-controls">
+          <button type="button" class="vmu-bulk-button" data-back hidden>К настройкам</button>
+          <button type="submit" class="vmu-bulk-primary">Предпросмотр</button>
+          <button type="button" class="vmu-bulk-primary" data-apply disabled hidden>Применить</button>
+          <button type="button" class="vmu-bulk-button" data-stop hidden>Остановить</button>
+        </div>
+      </form>`;
+    const form = panel.querySelector('form');
+    const options = panel.querySelector('[data-options]');
+    const status = panel.querySelector('[data-status]');
+    const results = panel.querySelector('[data-results]');
+    const apply = panel.querySelector('[data-apply]');
+    const submit = panel.querySelector('[type="submit"]');
+    const stop = panel.querySelector('[data-stop]');
+    const back = panel.querySelector('[data-back]');
+    function showStage(stage) {
+      for (const step of panel.querySelectorAll('[data-stage]')) {
+        if (step.dataset.stage === stage) step.setAttribute('aria-current', 'step');
+        else step.removeAttribute('aria-current');
+      }
+      panel.querySelector('[data-settings]').hidden = stage !== 'setup';
+      submit.hidden = stage !== 'setup';
+      back.hidden = stage === 'setup';
+      apply.hidden = stage !== 'review';
+    }
+    const operation = form.elements.operation;
+    const actions = [
+      ['tracks', 'Поля треков', editableTracks.length],
+      ['rename', 'Переименовать по файлам или Genius', editableTracks.length],
+      ['playlists', 'Поля плейлистов', playlists.length],
+      ['add', 'Добавить выбранные треки в плейлисты', tracks.length && playlists.length],
+      ['remove', 'Исключить выбранные треки из плейлистов', tracks.length && playlists.length],
+      ['delete-track', 'Удалить треки из музыки сообщества', ownerId.startsWith('-') && tracks.length],
+      ['cleanup', 'Дубли и недоступные треки в плейлистах', playlists.length],
+      ['genius', 'Добавить недостающие треки с Genius', playlists.length],
+      ['create', 'Создать плейлист из треков или файлов', tracks.length || library.length],
+      ['cover', 'Обложка плейлиста', playlists.length],
+      ['puerrito', 'Оформить выбранные плейлисты · ПУЭРРИТО', playlists.length],
+    ];
+    for (const [value, label, available] of actions) {
+      operation.add(new Option(label, value, false, false));
+      operation.options[operation.options.length - 1].disabled = !available;
+    }
+    operation.value = actions.find(([, , available]) => available)?.[0] || '';
+    panel.querySelector('[data-selection]').textContent = 'Треков: ' + tracks.length + ' · Плейлистов: ' + playlists.length;
+    let jobs = [];
+    let busy = false;
+    let stopped = false;
+    const imageUrls = new Set();
+    const value = name => form.elements.namedItem(name)?.value ?? '';
+    const files = () => [...(form.elements.namedItem('files')?.files || [])];
+    const clearPreview = () => {
+      jobs = [];
+      results.replaceChildren();
+      for (const url of imageUrls) URL.revokeObjectURL(url);
+      imageUrls.clear();
+      apply.disabled = true;
+      status.textContent = '';
+      showStage('setup');
+    };
+    back.onclick = () => {
+      clearPreview();
+      operation.focus();
+    };
+    const setBusy = (enabled, canStop = true) => {
+      busy = enabled;
+      back.disabled = enabled;
+      stop.hidden = !enabled || !canStop;
+      operation.disabled = submit.disabled = enabled;
+      apply.disabled = enabled || !jobs.some(job => job.apply && job.checkbox.checked);
+      options.inert = enabled;
+      for (const node of results.querySelectorAll('input, select')) node.disabled = enabled;
+    };
+    const close = () => { if (!busy) panel.close(); };
+    panel.querySelector('[data-close]').onclick = close;
+    panel.addEventListener('cancel', event => { if (busy) event.preventDefault(); });
+    panel.addEventListener('close', async () => {
+      panel.remove();
+      for (const url of imageUrls) URL.revokeObjectURL(url);
+      if (location.pathname.startsWith('/music/playlist/' + ownerId + '_')) {
+        try {
+          await returnBulkCatalog(ownerId);
+        } catch (error) {
+          document.getElementById('vmu-bulk-editor')?.close();
+          showToast(error.message, true);
+          return;
+        }
+      }
+    }, { once: true });
+    stop.onclick = () => {
+      stopped = true;
+      status.textContent = 'Остановка после текущего объекта…';
+    };
+
+    function renderOptions() {
+      clearPreview();
+      const kind = operation.value;
+      if (kind === 'tracks' || kind === 'playlists') {
+        options.innerHTML = `
+          <label>Поле <select name="field">
+            <option value="title">Название</option>
+            <option value="second">${kind === 'tracks' ? 'Исполнитель' : 'Описание'}</option>
+            <option value="hidden">Скрыть из поиска${kind === 'playlists' ? ' и рекомендаций' : ''}</option>
+            ${kind === 'tracks' ? '<option value="genre">Жанр</option>' : ''}
+          </select></label>
+          <label data-text>Правило <select name="rule">
+            <option value="set">Установить значение</option><option value="replace">Заменить текст</option>
+            <option value="remove">Удалить текст</option><option value="prefix">Добавить в начало</option>
+            <option value="suffix">Добавить в конец</option><option value="brackets">Убрать круглые скобки с содержимым</option>
+          </select></label>
+          <label data-search>Найти <input name="query"></label>
+          <label data-value>Текст <input name="value"></label>
+          <label data-hidden>Скрыть <select name="hidden"><option value="yes">Да</option><option value="no">Нет</option></select></label>
+          <label data-genre>Жанр <select name="genre"></select> <button type="button" data-load>Загрузить список ВК</button></label>`;
+        const update = () => {
+          const field = value('field');
+          const mode = value('rule');
+          const text = field === 'title' || field === 'second';
+          options.querySelector('[data-text]').hidden = !text;
+          options.querySelector('[data-value]').hidden = !text || ['remove', 'brackets'].includes(mode);
+          options.querySelector('[data-search]').hidden = !text || !['remove', 'replace'].includes(mode);
+          options.querySelector('[data-hidden]').hidden = field !== 'hidden';
+          options.querySelector('[data-genre]').hidden = field !== 'genre';
+        };
+        form.elements.field.onchange = form.elements.rule.onchange = update;
+        update();
+        options.querySelector('[data-load]').onclick = async () => {
+          let box;
+          pauseReading();
+          setBusy(true, false);
+          try {
+            if (location.pathname !== originPath) await returnBulkCatalog(ownerId);
+            box = await openBulkTrackEditor(editableTracks[0]);
+            const choices = await bulkGenreOptions(bulkEditorFields(box, false).genre);
+            form.elements.genre.replaceChildren(...choices.map(node => new Option(node.textContent.trim())));
+            status.textContent = 'Список жанров загружен';
+          } catch (error) { status.textContent = error.message; }
+          finally {
+            if (box) closeBulkNativeEditor(box);
+            setBusy(false);
+          }
+        };
+      } else if (kind === 'rename' || kind === 'create') {
+        options.innerHTML = `
+          ${kind === 'create' ? '<label>Название плейлиста <input name="title" maxlength="255"></label><label>Описание <textarea name="description"></textarea></label>' : ''}
+          <label>MP3 ${kind === 'create' ? '(необязательно)' : ''} <input type="file" name="files" accept=".mp3,audio/mpeg" multiple></label>
+          ${kind === 'rename' ? '<label>Или ссылка на альбом Genius <input name="genius"></label>' : ''}`;
+      } else if (kind === 'genius') {
+        options.innerHTML = '<label>Ссылка на альбом Genius <input name="genius" placeholder="Если пусто, искать по названию плейлиста"></label>';
+      } else if (kind === 'cover') {
+        options.innerHTML = `
+          <label>Изображение <input type="file" name="files" accept="image/*"> <span>Без файла обложка ищется на Genius.</span></label>
+          <label>Текст на обложке <textarea name="coverText"></textarea></label>
+          <label>Цвет текста <input name="coverColor" type="color" value="${VMU_COVER_DEFAULTS.textColor}"></label>
+          <label>Цвет обводки <input name="coverOutline" type="color" value="${VMU_COVER_DEFAULTS.outlineColor}"></label>
+          <label>Поворот <input name="coverRotation" type="number" min="-180" max="180" value="${VMU_COVER_DEFAULTS.rotation}"></label>`;
+      } else {
+        options.replaceChildren();
+      }
+    }
+    operation.onchange = renderOptions;
+    options.addEventListener('input', () => { if (!busy) clearPreview(); });
+
+    function addResult(label, detail, perform, selectedByDefault = true, image = null) {
+      const node = document.createElement('li');
+      const heading = document.createElement('label');
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = !!perform && selectedByDefault;
+      checkbox.hidden = !perform;
+      checkbox.onchange = () => { apply.disabled = !jobs.some(job => job.apply && job.checkbox.checked); };
+      heading.append(checkbox, document.createTextNode(' ' + label));
+      const body = document.createElement('div');
+      body.textContent = detail || 'Уже совпадает';
+      node.append(heading, body);
+      if (image) {
+        const thumbnail = document.createElement('img');
+        const url = URL.createObjectURL(image);
+        imageUrls.add(url);
+        thumbnail.src = url;
+        thumbnail.alt = 'Предпросмотр обложки · ' + label;
+        node.append(thumbnail);
+      }
+      results.append(node);
+      if (perform) jobs.push({ label, body, checkbox, apply: perform });
+    }
+
+    function chooseMatch(label, candidates, describe) {
+      return new Promise(resolve => {
+        const chooser = document.createElement('dialog');
+        chooser.className = 'vmu-bulk-changes';
+        const caption = document.createElement('p');
+        caption.textContent = 'Выберите совпадение · ' + label;
+        const select = document.createElement('select');
+        select.setAttribute('aria-label', 'Совпадающие записи');
+        candidates.forEach((track, index) => select.add(new Option(describe(track), String(index))));
+        const accept = document.createElement('button');
+        accept.textContent = 'Выбрать';
+        const skip = document.createElement('button');
+        skip.textContent = 'Пропустить';
+        let match = null;
+        accept.onclick = () => {
+          match = candidates[Number(select.value)];
+          chooser.close();
+        };
+        skip.onclick = () => chooser.close();
+        chooser.addEventListener('close', () => {
+          chooser.remove();
+          resolve(match);
+        }, { once: true });
+        chooser.append(caption, select, accept, skip);
+        document.body.append(chooser);
+        chooser.showModal();
+      });
+    }
+
+    const trackLabel = track => track.artist + ' — ' + track.title + ' · ' + track.id;
+    const completeTracks = playlist => {
+        if (!playlist.tracks || !playlist.scanComplete || plcIsIncomplete(playlist)) throw new Error('Состав не дочитан');
+      return playlist.tracks;
+    };
+    const readEntries = async link => {
+      if (!link) return Promise.all(files().map(file => fileToCheckEntry(file)));
+      let url;
+      try { url = new URL(link); } catch { throw new Error('Укажите ссылку на альбом Genius'); }
+      if (url.protocol !== 'https:' || !['genius.com', 'www.genius.com'].includes(url.hostname) || !url.pathname.startsWith('/albums/')) {
+        throw new Error('Укажите ссылку на альбом Genius');
+      }
+      const response = await geniusMsg('VKD_GENIUS_TRACKS', { albumUrl: url.href });
+      if (!response?.ok) throw new Error(response?.error || 'Genius не вернул треклист');
+      return response.tracks.map(entry => ({ title: stripGeniusTranslation(entry.title), artist: stripGeniusTranslation(entry.artist) }));
+    };
+    const each = async (items, label, task) => {
+      for (const item of items) {
+        if (stopped) break;
+        status.textContent = 'Подготовка · ' + label(item);
+        try { await task(item); }
+        catch (error) { addResult(label(item), 'Пропуск · ' + error.message); }
+      }
+    };
+    const membership = (playlist, original, additions, removals, selectedByDefault = true) => {
+      const ids = original.map(track => track.id);
+      if (new Set(ids).size !== ids.length) throw new Error('Состав содержит повтор одного ID');
+      const add = [...new Map(additions.filter(track => !ids.includes(track.id)).map(track => [track.id, track])).values()];
+      const remove = removals.filter(track => ids.includes(track.id));
+      const details = [...add.map(track => '+ ' + trackLabel(track)), ...remove.map(track => '− ' + trackLabel(track))].join('\n');
+      addResult(playlist.title, details, details ? () => changeBulkPlaylistMembership(
+        playlist, { add, remove: remove.map(track => track.id) }, ids,
+      ) : null, selectedByDefault);
+    };
+    const reviewMembership = (playlist, original, candidates, mode) => {
+      if (!candidates.length) return addResult(playlist.title, 'Подходящих записей нет');
+      const ids = original.map(track => track.id);
+      if (new Set(ids).size !== ids.length) throw new Error('Состав содержит повтор одного ID');
+      const controls = document.createElement('fieldset');
+      const legend = document.createElement('legend');
+      legend.textContent = playlist.title + (mode === 'add' ? ' · отметьте добавляемые записи' : ' · отметьте исключаемые записи');
+      controls.append(legend);
+      const choices = candidates.map(candidate => {
+        const label = document.createElement('label');
+        const check = document.createElement('input');
+        check.type = 'checkbox';
+        label.append(check, document.createTextNode(' ' + candidate.label));
+        controls.append(label);
+        return { track: candidate.track, check };
+      });
+      const row = document.createElement('li');
+      row.append(controls);
+      results.append(row);
+      const selected = () => choices.filter(item => item.check.checked).map(item => item.track);
+      const checkbox = { get checked() { return selected().length > 0; } };
+      controls.onchange = () => { apply.disabled = !jobs.some(job => job.apply && job.checkbox.checked); };
+      jobs.push({ label: playlist.title, body: legend, checkbox, apply: () => {
+        const tracks = selected();
+        return changeBulkPlaylistMembership(playlist, {
+          add: mode === 'add' ? tracks : [],
+          remove: mode === 'remove' ? tracks.map(track => track.id) : [],
+        }, ids);
+      } });
+    };
+
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (busy) return;
+      clearPreview();
+      stopped = false;
+      pauseReading();
+      setBusy(true);
+      const kind = operation.value;
+      try {
+        if (['tracks', 'rename', 'create', 'delete-track'].includes(kind) && location.pathname !== originPath) await returnBulkCatalog(ownerId);
+        if (kind === 'tracks' || kind === 'playlists') {
+          const key = value('field');
+          const playlist = kind === 'playlists';
+          const genre = value('genre');
+          if (key === 'genre' && !genre) throw new Error('Сначала загрузите список жанров ВК');
+          const rule = key === 'genre' ? () => genre : key === 'hidden' ? () => value('hidden') === 'yes'
+            : bulkTextRule(value('rule'), value('query'), value('value'));
+          const label = playlist ? item => item.title : trackLabel;
+          await each(playlist ? playlists : editableTracks, label, async item => {
+            const preview = await prepareBulkFieldEditor(item, playlist, { [key]: rule });
+            addResult(label(item), preview.details, preview.apply);
+          });
+        } else if (kind === 'add' || kind === 'remove') {
+          await each(playlists, item => item.title, async playlist =>
+            membership(playlist, completeTracks(playlist), kind === 'add' ? tracks : [], kind === 'remove' ? tracks : []));
+        } else if (kind === 'delete-track') {
+          await each(tracks, trackLabel, async track => {
+            await removeBulkCommunityTrack(track, ownerId, false);
+            addResult(trackLabel(track), 'Удаление из общей ленты музыки сообщества',
+              () => removeBulkCommunityTrack(track, ownerId, true), false);
+          });
+        } else if (kind === 'cleanup') {
+          await each(playlists, item => item.title, async playlist => {
+            const original = completeTracks(playlist);
+            const { dupeGroups, blockedIndices } = findDuplicatesAndBlocked(original);
+            const indices = new Set([...blockedIndices, ...dupeGroups.flatMap(group => group.indices)]);
+            if (!indices.size) return addResult(playlist.title, 'Дублей и недоступных записей не найдено');
+            const candidates = [...indices].map(index => {
+              const track = original[index];
+              return { track, label: trackLabel(track) + (blockedIndices.includes(index) ? ' · недоступен' : ' · дубль') };
+            });
+            reviewMembership(playlist, original, candidates, 'remove');
+          });
+        } else if (kind === 'rename' || kind === 'create' || kind === 'genius') {
+          await prepareBulkSourceJobs(kind, {
+            tracks: kind === 'rename' ? editableTracks : tracks, playlists, library, ownerId, value, files, each, readEntries,
+            completeTracks, addResult, trackLabel, reviewMembership, chooseMatch,
+          });
+        } else {
+          await each(playlists, item => item.title, async playlist => {
+            const preview = await prepareBulkCover(playlist, kind === 'puerrito', files()[0], {
+              text: value('coverText'), textColor: value('coverColor'), outlineColor: value('coverOutline'),
+              rotation: Math.max(-180, Math.min(180, Number(value('coverRotation')))),
+            }, () => stopped);
+            addResult(playlist.title, preview.details, preview.apply, true, preview.image);
+          });
+        }
+        status.textContent = stopped ? 'Подготовка остановлена' : 'Проверьте изменения перед применением';
+        showStage('review');
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        setBusy(false);
+        if (!apply.hidden) (apply.disabled ? back : apply).focus();
+      }
+    });
+
+    apply.onclick = async () => {
+      if (busy) return;
+      const queue = jobs.filter(job => job.apply && job.checkbox.checked);
+      if (!queue.length) return;
+      const confirmation = {
+        remove: 'Исключить отмеченные треки из плейлистов?',
+        cleanup: 'Исключить отмеченные треки из плейлистов?',
+        'delete-track': 'Удалить отмеченные треки из общей ленты музыки сообщества?',
+      }[operation.value];
+      if (confirmation && !window.confirm(confirmation + '\n\n' + queue.map(job => job.label).join('\n'))) return;
+      stopped = false;
+      showStage('result');
+      setBusy(true);
+      stop.focus();
+      let done = 0;
+      const report = [];
+      const entry = { id: crypto.randomUUID(), at: Date.now(),
+        operation: operation.selectedOptions[0]?.textContent, total: queue.length };
+      const saveProgress = (inProgress) => recordOperation?.({
+        ...entry, inProgress, stopped, results: report.slice(),
+      });
+      saveProgress(true);
+      for (const job of queue) {
+        if (stopped) break;
+        status.textContent = (done + 1) + ' из ' + queue.length + ' · ' + job.label;
+        let result;
+        try { result = await job.apply(); }
+        catch (error) { result = 'Ошибка · ' + error.message; }
+        report.push({ target: job.label, changes: job.body.textContent, result });
+        const outcome = document.createElement('span');
+        outcome.className = 'vmu-bulk-outcome';
+        outcome.textContent = result;
+        outcome.dataset.outcome = /^(ошибка|не подтверждено)/i.test(result) ? 'check' : 'normal';
+        job.body.after(outcome);
+        done++;
+        saveProgress(true);
+      }
+      status.textContent = (stopped ? 'Остановлено' : 'Обработано') + ' · ' + done + ' из ' + queue.length;
+      saveProgress(false);
+      jobs = [];
+      setBusy(false);
+      back.focus();
+    };
+    renderOptions();
+    document.body.append(panel);
+    panel.showModal();
+  }
+
+  function openBulkOpsPanel() {
+    if (document.getElementById('vmu-bulk-editor')) return;
+    const ownerId = getVkUserId();
+    if (!ownerId) {
+      showToast('Откройте раздел музыки, чтобы собрать каталог.', true);
+      return;
+    }
+
+    const dialog = document.createElement('dialog');
+    dialog.id = 'vmu-bulk-editor';
+    dialog.dataset.page = location.pathname;
+    dialog.setAttribute('aria-labelledby', 'vmu-bulk-title');
+    dialog.innerHTML = `
+      <header class="vmu-bulk-editor-head">
+        <h2 id="vmu-bulk-title">Массовые операции</h2>
+        <div class="vmu-bulk-editor-actions">
+          <button type="button" class="vmu-bulk-button" data-bulk="history">История</button>
+          <button type="button" class="vmu-bulk-primary" data-bulk="scan" disabled>Собрать данные</button>
+          <details class="vmu-bulk-update" data-bulk="update-menu" hidden>
+            <summary class="vmu-bulk-button">Обновить данные</summary>
+            <div class="vmu-bulk-update-content">
+              <button type="button" data-bulk="scan-all">Обновить всё</button>
+              <button type="button" data-bulk="retry-library" hidden>Дочитать ленту</button>
+              <button type="button" data-bulk="retry" hidden>Дочитать плейлисты</button>
+              <label>Плейлистов одновременно
+                <input class="vmu-plc-input" type="number" min="1" max="16" step="1" data-bulk="workers">
+              </label>
+            </div>
+          </details>
+        </div>
+        <button type="button" class="vmu-check-close" data-bulk="close" aria-label="Закрыть">${ICON_CLOSE}</button>
+      </header>
+      <div class="vmu-bulk-editor-status">
+        <button type="button" class="vmu-bulk-catalog-toggle vmu-bulk-button" data-bulk="catalog-toggle" aria-expanded="false" aria-controls="vmu-bulk-catalog">Плейлисты</button>
+        <details><summary>Лента <strong data-bulk="library-count"></strong></summary>
+          <p data-bulk="library-status" role="status"></p></details>
+        <details><summary>Плейлисты <strong data-bulk="playlist-count"></strong></summary>
+          <p data-bulk="playlist-status" role="status"></p></details>
+      </div>
+      <div class="vmu-bulk-editor-layout">
+        <aside class="vmu-bulk-editor-side" id="vmu-bulk-catalog" aria-label="Каталог">
+          <button class="vmu-bulk-editor-nav" type="button" data-bulk="library">Общая лента треков<span></span></button>
+          <button class="vmu-bulk-editor-nav" type="button" data-bulk="selection">Выбранные<span></span></button>
+          <h3 class="vmu-bulk-editor-side-heading">Плейлисты сообщества</h3>
+          <input class="vmu-plc-input" type="search" data-bulk="playlist-search" placeholder="Поиск плейлистов" aria-label="Поиск плейлистов">
+          <div class="vmu-bulk-editor-playlists" data-bulk="playlists"></div>
+        </aside>
+        <div class="vmu-bulk-split" data-bulk="split" role="separator" tabindex="0" aria-orientation="vertical"
+          aria-label="Ширина каталога плейлистов" aria-controls="vmu-bulk-catalog" aria-valuemin="206" aria-valuemax="460" aria-valuenow="272"></div>
+        <section class="vmu-bulk-editor-tracks" aria-label="Треки">
+          <div class="vmu-bulk-editor-tools">
+            <div class="vmu-bulk-editor-heading">
+              <h3 data-bulk="scope"></h3>
+              <span data-bulk="scope-state"></span>
+            </div>
+            <input class="vmu-plc-input" type="search" data-bulk="track-search" placeholder="Название или исполнитель" aria-label="Поиск треков" autofocus>
+            <div class="vmu-mode-switch" role="group" aria-label="Формат треклиста">
+              <button type="button" class="active" data-bulk="table-mode" aria-pressed="true">Таблица</button>
+              <button type="button" data-bulk="text-mode" aria-pressed="false">Текст</button>
+            </div>
+          </div>
+          <div class="vmu-bulk-text-tools" data-bulk="text-tools" hidden>
+            <label><input type="checkbox" data-bulk="with-id"> С ID</label>
+            <button type="button" class="vmu-bulk-button" data-bulk="copy-list">Копировать</button>
+            <button type="button" class="vmu-bulk-button" data-bulk="compare">Сверить строки</button>
+          </div>
+          <div class="vmu-bulk-editor-scroll" data-bulk="scroll">
+            <table data-bulk="table">
+              <thead>
+                <tr><th><input type="checkbox" data-bulk="select-page" aria-label="Выбрать треки на этой странице"></th>
+                  <th scope="col">Название</th><th scope="col">Исполнитель</th><th scope="col">Время</th></tr>
+              </thead>
+              <tbody data-bulk="rows"></tbody>
+            </table>
+            <textarea class="vmu-bulk-editor-text" data-bulk="text" aria-label="Треклист целиком" readonly hidden></textarea>
+            <p class="vmu-bulk-editor-empty" data-bulk="empty" hidden></p>
+          </div>
+          <div class="vmu-bulk-editor-pages" data-bulk="pages">
+            <span data-bulk="page-label"></span>
+            <button type="button" class="vmu-plc-link" data-bulk="latest">К последним</button>
+            <button type="button" class="vmu-plc-link" data-bulk="prev" aria-label="Предыдущая страница">Назад</button>
+            <button type="button" class="vmu-plc-link" data-bulk="next" aria-label="Следующая страница">Далее</button>
+          </div>
+        </section>
+      </div>
+      <footer class="vmu-bulk-editor-footer" data-bulk="selection-tools" hidden>
+        <strong data-bulk="selected-count" role="status"></strong>
+        <button type="button" class="vmu-plc-link" data-bulk="clear">Снять выбор</button>
+        <button type="button" class="vmu-pick-btn" data-bulk="copy">Копировать выбранные</button>
+        <button type="button" class="vmu-pick-btn" data-bulk="changes">Изменить</button>
+      </footer>
+      <span class="vmu-bulk-sr" data-bulk="feedback" role="status"></span>
+    `;
+    document.body.append(dialog);
+
+    const el = name => dialog.querySelector('[data-bulk="' + name + '"]');
+    const count = new Intl.NumberFormat('ru-RU');
+    const split = el('split');
+    const widthKey = 'vmu_bulk_catalog_width';
+    let catalogWidth = 272;
+    function resizeCatalog(width) {
+      catalogWidth = Math.max(206, Math.min(460, Math.round(width)));
+      dialog.style.setProperty('--vmu-catalog-width', catalogWidth + 'px');
+      split.setAttribute('aria-valuenow', String(catalogWidth));
+    }
+    resizeCatalog(Number(localStorage.getItem(widthKey)) || catalogWidth);
+    split.addEventListener('keydown', event => {
+      const next = { ArrowLeft: catalogWidth - 16, ArrowRight: catalogWidth + 16, Home: 206, End: 460 }[event.key];
+      if (next == null) return;
+      event.preventDefault();
+      resizeCatalog(next);
+      localStorage.setItem(widthKey, catalogWidth);
+    });
+    let drag;
+    split.addEventListener('pointerdown', event => {
+      if (event.button !== 0) return;
+      split.setPointerCapture(event.pointerId);
+      drag = { x: event.clientX, width: catalogWidth };
+    });
+    split.addEventListener('pointermove', event => {
+      if (drag) resizeCatalog(drag.width + event.clientX - drag.x);
+    });
+    split.addEventListener('lostpointercapture', () => {
+      if (!drag) return;
+      drag = null;
+      localStorage.setItem(widthKey, catalogWidth);
+    });
+    const toggleCatalog = open => {
+      dialog.toggleAttribute('data-catalog-open', open);
+      el('catalog-toggle').setAttribute('aria-expanded', String(open));
+    };
+    el('catalog-toggle').onclick = () => toggleCatalog(!dialog.hasAttribute('data-catalog-open'));
+    const norm = value => String(value || '').trim().toLocaleLowerCase('ru').replace(/ё/g, 'е');
+    const range = (value, total) => count.format(value) + (total > 0 ? ' из ' + count.format(total) : '');
+    const selected = new Map();
+    const playlists = new Map();
+    const selectedPlaylists = new Set();
+    const nav = new Map([['library', el('library')], ['selection', el('selection')]]);
+    let library = [];
+    let scope = 'library';
+    let page = 0;
+    let pageTracks = [];
+    let controller = null;
+    let running = false;
+    let libraryStatus = '';
+    let playlistStatus = '';
+    let textMode = false;
+    let libraryExpected = null;
+    let libraryReady = false;
+    let libraryEndReason = '';
+    let playlistExpected = 0;
+    let catalogComplete = false;
+    let restoring = true;
+    let scanAt = null;
+    let history = [];
+    let checkpoint = null;
+    let storageWrites = Promise.resolve();
+    const storageKey = 'vmu_music_scan_v1:' + location.hostname + ':' + ownerId;
+    const historyKey = storageKey + ':history';
+    const pageSize = 75;
+    const workers = el('workers');
+    const workerKey = 'vmu_bulk_workers';
+    const workerCount = value => Math.max(1, Math.min(16, Math.trunc(Number(value) || 3)));
+    workers.value = workerCount(localStorage.getItem(workerKey));
+    workers.addEventListener('change', () => {
+      workers.value = workerCount(workers.value);
+      localStorage.setItem(workerKey, workers.value);
+    });
+
+    function storeBulkData(key, value) {
+      storageWrites = storageWrites.catch(() => {}).then(() => chrome.storage.local.set({ [key]: value }));
+      void storageWrites.catch(error => showToast('Не удалось сохранить данные: ' + error.message, true));
+    }
+
+    function saveSnapshot() {
+      clearTimeout(checkpoint);
+      checkpoint = null;
+      if (!scanAt) return;
+      storeBulkData(storageKey, {
+        scanAt, library, libraryExpected, libraryReady, libraryEndReason, playlistExpected, catalogComplete,
+        playlists: [...playlists.values()].map(item => ({
+          id: item.id, title: item.title, accessHash: item.accessHash, declared: item.declared,
+          tracks: (item.preview?.length || 0) > (item.tracks?.length || 0) ? item.preview : item.tracks || null,
+          scanComplete: !!item.scanComplete,
+          scanError: item.scanError || null,
+        })),
+      });
+    }
+
+    function scheduleCheckpoint() {
+      if (!checkpoint) checkpoint = setTimeout(saveSnapshot, 5000);
+    }
+
+    function recordOperation(entry) {
+      history = [entry, ...history.filter(previous => previous.id !== entry.id)].slice(0, 30);
+      storeBulkData(historyKey, history);
+    }
+
+    function updateScanButtons() {
+      el('scan').disabled = restoring;
+      el('scan').textContent = running ? 'Остановить чтение' : 'Собрать данные';
+      el('scan').hidden = !!scanAt && !running;
+      el('update-menu').hidden = !scanAt || running;
+      if (running) el('update-menu').open = false;
+      el('retry').hidden = running || !scanAt || (catalogComplete &&
+        [...playlists.values()].every(item => item.scanComplete));
+      el('retry-library').hidden = running || !scanAt || libraryReady;
+    }
+
+    async function restoreSnapshot() {
+      try {
+        const stored = await chrome.storage.local.get([storageKey, historyKey]);
+        if (!dialog.open) return;
+        history = Array.isArray(stored[historyKey]) ? stored[historyKey] : [];
+        const snapshot = stored[storageKey];
+        if (!snapshot) return;
+        ({ scanAt, library, libraryExpected, libraryReady, playlistExpected, catalogComplete } = snapshot);
+        library = [...new Map(library.filter(track => track.id).map(track => [track.id, track])).values()];
+        libraryReady = libraryReady && library.length === libraryExpected;
+        libraryEndReason = snapshot.libraryEndReason || '';
+        addPlaylistButtons(snapshot.playlists.map((item, index) => ({ ...plcMakePlaylist(item, index), ...item })));
+        libraryStatus = range(library.length, libraryExpected) + ' · сохранено ' + new Date(scanAt).toLocaleString('ru-RU');
+        if (libraryEndReason) libraryStatus += ' · ' + libraryEndReason;
+        if (history[0]?.at > scanAt) libraryStatus += ' · есть более поздние обработки';
+        playlistStatus = 'Сохранено: ' + range([...playlists.values()].filter(item => item.scanComplete).length, playlistExpected);
+        el('library').lastElementChild.textContent = count.format(library.length);
+      } catch (error) {
+        libraryStatus = 'Не удалось загрузить сохранённые данные · ' + error.message;
+      } finally {
+        restoring = false;
+        if (!libraryStatus) libraryStatus = 'Нажмите «Собрать данные»';
+        updateScanButtons();
+        updateStatus();
+        renderTracks();
+      }
+    }
+
+    function updateStatus() {
+      const update = (name, value) => {
+        const target = el(name);
+        if (target.textContent !== value) target.textContent = value;
+      };
+      update('library-status', libraryStatus || '—');
+      update('playlist-status', playlistStatus || '—');
+      update('library-count', scanAt ? range(library.length, libraryExpected) : '—');
+      update('playlist-count', scanAt ? range([...playlists.values()].filter(item => item.scanComplete).length, playlistExpected) : '—');
+    }
+
+    function makeCell(text) {
+      const cell = document.createElement('td');
+      cell.textContent = text;
+      return cell;
+    }
+
+    function duration(seconds) {
+      if (!(seconds > 0)) return '—';
+      return Math.floor(seconds / 60) + ':' + String(Math.floor(seconds % 60)).padStart(2, '0');
+    }
+
+    function updateSelection() {
+      const selectedHere = pageTracks.filter(track => selected.has(track.id)).length;
+      const selectPage = el('select-page');
+      selectPage.disabled = !pageTracks.some(track => track.id);
+      selectPage.checked = selectedHere > 0 && selectedHere === pageTracks.filter(track => track.id).length;
+      selectPage.indeterminate = selectedHere > 0 && !selectPage.checked;
+      el('selection-tools').hidden = !(selected.size || selectedPlaylists.size);
+      el('selected-count').textContent = 'Треков: ' + count.format(selected.size) +
+        (selectedPlaylists.size ? ' · Плейлистов: ' + count.format(selectedPlaylists.size) : '');
+      el('selection').lastElementChild.textContent = count.format(selected.size);
+      el('copy').disabled = !selected.size;
+      el('clear').disabled = !(selected.size || selectedPlaylists.size);
+      el('changes').disabled = running || !(selected.size || selectedPlaylists.size);
+    }
+
+    function tracklistSource() {
+      if (scope === 'library') return library;
+      if (scope === 'selection') return [...selected.values()];
+      const playlist = playlists.get(scope);
+      return playlist?.preview || playlist?.tracks || [];
+    }
+
+    function updateScopeState() {
+      const playlist = playlists.get(scope);
+      let state = scope === 'library' && libraryReady ? 'Строк: ' + range(library.length, libraryExpected) : '';
+      if (playlist) {
+        const rows = playlist.preview || playlist.tracks;
+        if (playlist.scanError) state = playlist.scanError;
+        else if (rows) state = 'Строк: ' + range(rows.length, playlist.declared);
+        else state = running ? 'В очереди на чтение' : 'Ещё не прочитан';
+      }
+      el('scope-state').textContent = state;
+    }
+
+    function renderTracks() {
+      const playlist = playlists.get(scope);
+      const source = tracklistSource();
+      const empty = el('empty');
+      const lines = el('text');
+      el('scope').textContent = playlist?.title || (scope === 'selection' ? 'Выбранные треки' : 'Общая лента треков');
+      updateScopeState();
+      el('table').hidden = el('pages').hidden = el('track-search').hidden = textMode;
+      el('text-tools').hidden = !textMode;
+      el('copy-list').disabled = !source.length;
+      lines.hidden = !textMode || !source.length;
+      if (textMode && source.length) {
+        const text = serializeBulkTracklist(source, el('with-id').checked);
+        if (lines.value !== text) lines.value = text;
+      }
+      const query = norm(el('track-search').value);
+      const found = query && !textMode ? source.filter(track => norm(track.title + ' ' + track.artist).includes(query)) : source;
+      const last = Math.max(0, Math.ceil(found.length / pageSize) - 1);
+      page = Math.min(page, last);
+      pageTracks = found.slice(page * pageSize, (page + 1) * pageSize);
+      empty.hidden = !!pageTracks.length;
+      empty.textContent = query && !textMode ? 'Ничего не найдено' : playlist?.scanError ? 'ВК не вернул треклист' :
+        running && scope !== 'selection' && !playlist?.tracks && !(scope === 'library' && libraryReady)
+          ? 'Читаем треки…' : scope === 'selection' ? 'Треки ещё не выбраны' : 'Треков нет';
+      if (textMode) {
+        updateSelection();
+        return;
+      }
+
+      const rows = document.createDocumentFragment();
+      for (const track of pageTracks) {
+        const row = document.createElement('tr');
+        const select = document.createElement('td');
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.disabled = !track.id;
+        box.checked = selected.has(track.id);
+        box.setAttribute('aria-label', 'Выбрать ' + (track.title || 'трек'));
+        box.addEventListener('change', () => {
+          if (box.checked) selected.set(track.id, track);
+          else selected.delete(track.id);
+          if (scope === 'selection' && !box.checked) renderTracks();
+          else {
+            row.classList.toggle('vmu-bulk-editor-row-selected', box.checked);
+            updateSelection();
+          }
+        });
+        select.append(box);
+        row.classList.toggle('vmu-bulk-editor-row-selected', box.checked);
+        const title = makeCell(track.title || 'Без названия');
+        if (track.id) title.title = 'ID ВК: ' + track.id;
+        if (track.isBlocked) {
+          row.classList.add('vmu-bulk-editor-row-blocked');
+          const badge = document.createElement('span');
+          badge.className = 'vmu-bulk-editor-blocked';
+          badge.textContent = 'Забанен';
+          badge.dataset.vmuTip = 'ВК пометил трек как недоступный';
+          title.append(badge);
+        }
+        row.append(select, title, makeCell(track.artist || '—'), makeCell(duration(track.duration)));
+        rows.append(row);
+      }
+      el('rows').replaceChildren(rows);
+      el('prev').disabled = page === 0;
+      el('next').disabled = page === last;
+      el('latest').disabled = !found.length;
+      el('page-label').textContent = found.length
+        ? count.format(page * pageSize + 1) + '–' + count.format(page * pageSize + pageTracks.length) + ' из ' + count.format(found.length)
+        : '0 треков';
+      updateSelection();
+    }
+
+    function selectScope(id) {
+      nav.get(scope)?.setAttribute('aria-pressed', 'false');
+      scope = id;
+      if (dialog.hasAttribute('data-catalog-open')) {
+        toggleCatalog(false);
+        if (el('catalog-toggle').checkVisibility()) el('catalog-toggle').focus();
+      }
+      nav.get(scope)?.setAttribute('aria-pressed', 'true');
+      page = 0;
+      el('scroll').scrollTop = 0;
+      renderTracks();
+    }
+
+    function filterPlaylists() {
+      const query = norm(el('playlist-search').value);
+      for (const [id, playlist] of playlists) nav.get(id).parentElement.hidden = !norm(playlist.title).includes(query);
+    }
+
+    function addPlaylistButtons(items) {
+      const buttons = document.createDocumentFragment();
+      for (const playlist of items) {
+        if (!playlist.id || playlists.has(playlist.id)) continue;
+        playlists.set(playlist.id, playlist);
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'vmu-bulk-editor-nav';
+        button.setAttribute('aria-pressed', 'false');
+        const title = document.createElement('span');
+        title.textContent = playlist.title;
+        button.title = playlist.title;
+        const amount = document.createElement('span');
+        amount.textContent = playlist.tracks ? range(playlist.tracks.length, playlist.declared)
+          : playlist.declared == null ? '' : count.format(playlist.declared);
+        if (playlist.scanError) amount.setAttribute('data-vmu-tip', playlist.scanError);
+        button.append(title, amount);
+        button.addEventListener('click', () => selectScope(playlist.id));
+        nav.set(playlist.id, button);
+        const entry = document.createElement('div');
+        entry.className = 'vmu-bulk-playlist-choice';
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.setAttribute('aria-label', 'Выбрать плейлист «' + playlist.title + '»');
+        checkbox.checked = selectedPlaylists.has(playlist.id);
+        checkbox.addEventListener('change', () => {
+          if (checkbox.checked) selectedPlaylists.add(playlist.id);
+          else selectedPlaylists.delete(playlist.id);
+          updateSelection();
+        });
+        entry.append(checkbox, button);
+        buttons.append(entry);
+      }
+      el('playlists').append(buttons);
+      filterPlaylists();
+    }
+
+    async function readLibrary(signal, retryOnly, activate) {
+      if (retryOnly && libraryReady) return;
+      const job = { kind: 'library', ownerId, expected: libraryExpected, activate };
+      const collected = [];
+      libraryEndReason = '';
+      let libraryFrame;
+      const progress = (loaded, total, batch, waiting) => {
+        libraryExpected = total ?? libraryExpected;
+        for (const track of batch) collected.push(track);
+        if (collected.length >= library.length) library = collected;
+        scheduleCheckpoint();
+        libraryStatus = range(library.length, libraryExpected) +
+          (loaded < library.length ? ' · повторное чтение: ' + count.format(loaded) : '') +
+          (waiting ? ' · ждём следующую порцию от ВК' : '');
+        el('library').lastElementChild.textContent = count.format(library.length);
+        if (batch.length && scope === 'library' && libraryFrame == null) {
+          libraryFrame = requestAnimationFrame(() => {
+            libraryFrame = undefined;
+            if (dialog.open && scope === 'library') renderTracks();
+          });
+        }
+        updateStatus();
+      };
+      try {
+        const result = await readBulkDom(job, signal, progress);
+        signal.throwIfAborted();
+        if (result.tracks.length >= library.length || result.complete) library = result.tracks;
+        libraryExpected = result.expected ?? libraryExpected;
+        libraryReady = result.complete;
+        libraryEndReason = libraryReady ? '' : result.endReason || 'ВК не отдал полный список';
+        libraryStatus = range(library.length, libraryExpected) +
+          (libraryEndReason ? ' · ' + libraryEndReason : '');
+        el('library').lastElementChild.textContent = count.format(library.length);
+        if (scope === 'library') renderTracks();
+      } catch (error) {
+        if (!signal.aborted) {
+          libraryEndReason = 'Ошибка чтения: ' + error.message;
+          libraryStatus = range(library.length, libraryExpected) + ' · ' + libraryEndReason;
+        }
+      } finally {
+        cancelAnimationFrame(libraryFrame);
+        updateStatus();
+      }
+    }
+
+    async function scan(signal, retryOnly) {
+      const ownerInfo = document.querySelector('[data-testid="AudioCatalog_BlockMusicOwner"]')?.textContent || '';
+      const declared = Number((ownerInfo.match(/(\d[\d\s]*)\s+плейлист(?:ов|а)?(?![а-я])/i)?.[1] || '').replace(/\s/g, ''));
+      if (!retryOnly) {
+        libraryExpected = getPageTrackCount();
+        await readLibrary(signal, false, false);
+      }
+      if (signal.aborted) return;
+      const playlistRead = (async () => {
+        let catalogError;
+        if (!catalogComplete) {
+          playlistExpected = Math.max(playlistExpected, declared);
+          const link = findSectionShowAll('Плейлисты');
+          const sectionId = link?.pathname?.match(/^\/music\/catalog\/([^/]+)\/?$/)?.[1];
+          const showPlaylists = items => addPlaylistButtons(items.map((item, index) => ({
+            ...plcMakePlaylist(item, playlists.size + index), accessHash: item.accessHash || '',
+          })));
+          try {
+            const result = await readBulkDom({
+              kind: 'catalog', ownerId, sectionId, expected: playlistExpected || null,
+            }, signal, (_loaded, _total, batch, waiting) => {
+              showPlaylists(batch);
+              playlistStatus = 'Найдено ' + range(playlists.size, playlistExpected) + (waiting ? ' · ждём продолжение от ВК' : '');
+              updateStatus();
+            });
+            showPlaylists(result.items);
+            catalogComplete = playlistExpected > 0 ? playlists.size === playlistExpected :
+              /\b0\s+плейлист/i.test(ownerInfo);
+          } catch (error) {
+            catalogError = error.message;
+          }
+          signal.throwIfAborted();
+          playlistExpected = Math.max(playlists.size, playlistExpected);
+        }
+        const catalogStatus = catalogComplete ? '' : 'Каталог: ' + range(playlists.size, playlistExpected) +
+          (catalogError ? ' · ' + catalogError : ' · загружен частично');
+        if (!playlists.size) {
+          playlistStatus = catalogComplete ? 'Плейлистов нет' : catalogStatus;
+          updateStatus();
+          return;
+        }
+        const catalogSuffix = catalogStatus ? ' · ' + catalogStatus : '';
+        const completed = playlist => playlist.scanComplete === true;
+        const pending = [...playlists.values()].filter(playlist => !completed(playlist));
+        let read = playlists.size - pending.length;
+        let incomplete = 0;
+        const liveCounts = new Map();
+        const updatePlaylistProgress = () => {
+          const loadedTracks = [...playlists.values()].reduce((sum, item) =>
+            sum + (liveCounts.get(item.id) ?? item.preview?.length ?? item.tracks?.length ?? 0), 0);
+          playlistStatus = 'Плейлисты: ' + range(read, playlistExpected) +
+            ' · прочитано треков: ' + count.format(loadedTracks) +
+            (incomplete ? ' · не дочитано: ' + count.format(incomplete) : '') + catalogSuffix;
+          updateStatus();
+        };
+        await plcScanTracks(pending, {
+          method: 'window', concurrency: retryOnly ? Math.min(2, workerCount(workers.value)) : workerCount(workers.value),
+          shouldRead: playlist => !completed(playlist), token: { get cancel() { return signal.aborted; } },
+          fetchTracks: async playlist => {
+            try {
+              const [, playlistOwnerId, playlistId] = playlist.id.match(/^(-?\d+)_(\d+)$/) || [];
+              if (!playlistId) throw new Error('Не удалось определить ID плейлиста');
+              const preview = [];
+              const result = await readBulkDom({
+                kind: 'playlist', ownerId: playlistOwnerId, playlistId, accessHash: playlist.accessHash, expected: playlist.declared,
+              }, signal, (loaded, total, batch) => {
+                  for (const track of batch) preview.push(track);
+                  const saved = Math.max(playlist.preview?.length || 0, playlist.tracks?.length || 0);
+                  if (preview.length >= saved) playlist.preview = preview;
+                  playlist.readCount = Math.max(loaded, saved);
+                  liveCounts.set(playlist.id, playlist.readCount);
+                  nav.get(playlist.id).lastElementChild.textContent = range(playlist.readCount, total);
+                  updatePlaylistProgress();
+                  if (scope === playlist.id) renderTracks();
+                  scheduleCheckpoint();
+                });
+              playlist.declared = result.expected ?? playlist.declared;
+              playlist.scanComplete = result.complete;
+              if (!result.complete) {
+                if (!playlist.tracks || result.tracks.length >= playlist.tracks.length) playlist.tracks = result.tracks;
+                playlist.scanError = result.expected == null ? 'ВК не показал точное число треков'
+                  : 'ВК показал ' + range(result.tracks.length, result.expected) + ' треков';
+                return { ok: false, error: playlist.scanError };
+              }
+              delete playlist.preview;
+              playlist.tracks = result.tracks;
+              return { ok: true, source: 'dom', tracks: result.tracks, tried: { window: true } };
+            } catch (error) {
+              if (!signal.aborted) playlist.scanError = error.message;
+              return { ok: false, error: error.message };
+            }
+          },
+          onProgress(_done, _total, playlist, active) {
+            if (signal.aborted) return;
+            const amount = nav.get(playlist.id).lastElementChild;
+            amount.removeAttribute('data-vmu-tip');
+            if (active.includes(playlist)) {
+              playlist.scanError = null;
+              playlist.readCount = Math.max(playlist.preview?.length || 0, playlist.tracks?.length || 0);
+              liveCounts.set(playlist.id, playlist.readCount);
+              amount.textContent = playlist.readCount ? range(playlist.readCount, playlist.declared) : '…';
+            } else if (completed(playlist)) {
+              liveCounts.delete(playlist.id);
+              amount.textContent = count.format(playlist.tracks.length);
+              read++;
+            } else {
+              amount.textContent = range(playlist.tracks?.length || playlist.preview?.length || 0, playlist.declared) + ' !';
+              amount.setAttribute('data-vmu-tip', playlist.scanError || 'ВК показал часть треклиста');
+              incomplete++;
+            }
+            if (scope === playlist.id) renderTracks();
+            updatePlaylistProgress();
+            scheduleCheckpoint();
+          },
+        });
+        if (signal.aborted) return;
+        playlistStatus = 'Плейлистов прочитано: ' + range(read, playlistExpected) +
+          (incomplete ? ' · не дочитано: ' + count.format(incomplete) : '') + catalogSuffix;
+        updateStatus();
+      })().catch(error => {
+        if (!signal.aborted) playlistStatus = 'Плейлисты — ' + error.message;
+        updateStatus();
+      });
+
+      await playlistRead;
+    }
+
+    async function start(retryOnly = false, libraryOnly = false) {
+      controller = new AbortController();
+      const { signal } = controller;
+      running = true;
+      scanAt = Date.now();
+      const fromScan = dialog.querySelector('.vmu-bulk-editor-actions').contains(document.activeElement);
+      updateScanButtons();
+      if (fromScan) el('scan').focus();
+      updateSelection();
+      if (libraryOnly) libraryStatus = range(library.length, libraryExpected) + ' · читаем в отдельной активной вкладке';
+      else if (retryOnly) playlistStatus = 'Дочитываем плейлисты';
+      else {
+        libraryStatus = 'Читаем общую ленту';
+        playlistStatus = 'Читаем каталог плейлистов';
+        catalogComplete = false;
+        playlistExpected = 0;
+        for (const id of playlists.keys()) nav.delete(id);
+        playlists.clear();
+        el('playlists').replaceChildren();
+        library = [];
+        libraryReady = false;
+        el('library').lastElementChild.textContent = '';
+        if (scope !== 'selection') selectScope('library');
+      }
+      updateStatus();
+      try {
+        if (libraryOnly) await readLibrary(signal, true, true);
+        else await scan(signal, retryOnly);
+      } finally {
+        if (signal.aborted && !libraryReady) libraryEndReason = dialog.open ? 'Чтение остановлено кнопкой' : 'Панель закрыта при чтении';
+        saveSnapshot();
+        if (!dialog.open) return;
+        const restoreScanFocus = document.activeElement === el('scan');
+        running = false;
+        updateScanButtons();
+        if (restoreScanFocus) el('update-menu').querySelector('summary').focus();
+        if (signal.aborted) {
+          if (!libraryOnly) playlistStatus += ' · чтение остановлено кнопкой';
+          if (!libraryReady) libraryStatus = range(library.length, libraryExpected) + ' · ' + libraryEndReason;
+        }
+        updateStatus();
+        renderTracks();
+      }
+    }
+
+    el('close').addEventListener('click', () => dialog.close());
+    dialog.addEventListener('keydown', event => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (el('update-menu').open) {
+        el('update-menu').open = false;
+        el('update-menu').querySelector('summary').focus();
+        return;
+      }
+      if (dialog.hasAttribute('data-catalog-open')) {
+        toggleCatalog(false);
+        el('catalog-toggle').focus();
+        return;
+      }
+      dialog.close();
+    }, true);
+    dialog.addEventListener('close', () => {
+      controller?.abort();
+      dialog.remove();
+    }, { once: true });
+    el('scan').addEventListener('click', () => {
+      if (running) controller.abort();
+      else if (!restoring) void start();
+    });
+    el('scan-all').onclick = () => { if (!running && !restoring) void start(); };
+    dialog.addEventListener('pointerdown', event => {
+      if (el('update-menu').open && !el('update-menu').contains(event.target)) el('update-menu').open = false;
+    });
+    el('retry').addEventListener('click', () => { if (!running && !restoring) void start(true); });
+    el('retry-library').addEventListener('click', () => { if (!running && !restoring) void start(true, true); });
+    el('library').addEventListener('click', () => selectScope('library'));
+    el('selection').addEventListener('click', () => selectScope('selection'));
+    el('playlist-search').addEventListener('input', filterPlaylists);
+    el('track-search').addEventListener('input', () => {
+      page = 0;
+      el('scroll').scrollTop = 0;
+      renderTracks();
+    });
+    for (const [mode, useText] of [['table-mode', false], ['text-mode', true]]) {
+      el(mode).addEventListener('click', () => {
+        textMode = useText;
+        for (const variant of ['table-mode', 'text-mode']) {
+          el(variant).classList.toggle('active', variant === mode);
+          el(variant).setAttribute('aria-pressed', String(variant === mode));
+        }
+        el('scroll').scrollTop = 0;
+        renderTracks();
+      });
+    }
+    for (const [name, delta] of [['prev', -1], ['next', 1]]) el(name).addEventListener('click', () => {
+      page += delta;
+      el('scroll').scrollTop = 0;
+      renderTracks();
+    });
+    el('latest').addEventListener('click', () => {
+      page = Number.MAX_SAFE_INTEGER;
+      renderTracks();
+      el('scroll').scrollTop = el('scroll').scrollHeight;
+    });
+    el('select-page').addEventListener('change', event => {
+      for (const track of pageTracks) {
+        if (!track.id) continue;
+        if (event.target.checked) selected.set(track.id, track);
+        else selected.delete(track.id);
+      }
+      renderTracks();
+    });
+    el('clear').addEventListener('click', () => {
+      selected.clear();
+      selectedPlaylists.clear();
+      for (const checkbox of el('playlists').querySelectorAll('input[type="checkbox"]')) checkbox.checked = false;
+      renderTracks();
+    });
+    async function copyList(tracks) {
+      try {
+        await navigator.clipboard.writeText(serializeBulkTracklist(tracks, el('with-id').checked));
+        el('feedback').textContent = 'Строк скопировано: ' + count.format(tracks.length);
+        showToast(el('feedback').textContent);
+      } catch {
+        el('feedback').textContent = 'Не удалось скопировать треклист';
+        showToast(el('feedback').textContent, true);
+      }
+    }
+    el('copy').addEventListener('click', () => copyList([...selected.values()]));
+    el('copy-list').addEventListener('click', () => copyList(tracklistSource()));
+    el('with-id').addEventListener('change', () => { if (textMode) renderTracks(); });
+    function openBulkReport(title) {
+      const popup = document.createElement('dialog');
+      popup.className = 'vmu-bulk-changes vmu-bulk-report';
+      popup.setAttribute('aria-labelledby', 'vmu-bulk-report-title');
+      popup.innerHTML = '<header><h2 id="vmu-bulk-report-title"></h2><button type="button" class="vmu-bulk-button">Закрыть</button></header><section></section>';
+      popup.querySelector('h2').textContent = title;
+      popup.querySelector('button').onclick = () => popup.close();
+      popup.addEventListener('close', () => popup.remove(), { once: true });
+      document.body.append(popup);
+      popup.showModal();
+      return popup.querySelector('section');
+    }
+    el('compare').addEventListener('click', () => {
+      const view = openBulkReport('Сверка треков');
+      view.className = 'vmu-bulk-compare';
+      view.innerHTML = `
+        <div>
+          <label>Исходный треклист
+            <textarea rows="12" placeholder="Исполнитель — Название, ID или ссылка ВК"></textarea>
+          </label>
+          <button type="button" class="vmu-bulk-primary">Сопоставить</button>
+        </div>
+        <div>
+          <h3>Совпадения</h3>
+          <p data-compare-state role="status"></p>
+          <ol class="vmu-bulk-results"></ol>
+        </div>`;
+      const input = view.querySelector('textarea');
+      const rows = selected.size ? [...selected.values()] : playlists.has(scope) ? tracklistSource() : [];
+      input.value = serializeBulkTracklist(rows, true);
+      const run = () => {
+        const lines = input.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+        const report = compareBulkTracklist(input.value, library, [...playlists.values()], catalogComplete);
+        const list = view.querySelector('ol');
+        list.replaceChildren();
+        for (const [index, result] of (report ? report.split('\n') : []).entries()) {
+          const row = document.createElement('li');
+          const track = document.createElement('strong');
+          const match = document.createElement('div');
+          track.textContent = lines[index];
+          match.textContent = result.slice(lines[index].length).replace(/^\s*→\s*/, '');
+          row.append(track, match);
+          list.append(row);
+        }
+        const complete = catalogComplete && [...playlists.values()].every(playlist => playlist.scanComplete);
+        view.querySelector('[data-compare-state]').textContent = !lines.length ? 'Вставьте строки для сверки' :
+          'Строк проверено: ' + count.format(lines.length) + (complete ? '' : ' · каталог прочитан частично');
+      };
+      view.querySelector('button').onclick = run;
+      if (input.value) run();
+    });
+    el('history').addEventListener('click', () => {
+      const view = openBulkReport('История обработок');
+      view.className = 'vmu-bulk-history';
+      if (!history.length) view.textContent = 'Сохранённых обработок пока нет.';
+      for (const entry of history) {
+        const details = document.createElement('details');
+        const summary = document.createElement('summary');
+        summary.textContent = new Date(entry.at).toLocaleString('ru-RU') + ' · ' + entry.operation +
+          ' · ' + range(entry.results.length, entry.total) +
+          (entry.inProgress ? ' · итог ещё не записан' : entry.stopped ? ' · остановлено' : '');
+        const report = document.createElement('pre');
+        report.textContent = entry.results.map(item => [item.target, item.changes, item.result].filter(Boolean).join('\n')).join('\n\n');
+        details.append(summary, report);
+        view.append(details);
+      }
+    });
+    el('changes').addEventListener('click', () => openBulkChangePanel(
+      [...selected.values()], [...selectedPlaylists].map(id => playlists.get(id)), library, ownerId,
+      () => {},
+      entry => {
+        recordOperation(entry);
+        libraryStatus = 'Снимок до изменений · для новых данных нажмите «Обновить всё»';
+        updateStatus();
+      },
+    ));
+
+    dialog.showModal();
+    void restoreSnapshot();
   }
 
   // Real button, inserted as a sibling into VK's own button group next to
@@ -8837,11 +11149,9 @@
     btn.setAttribute('aria-label', 'Массовые операции');
     btn.setAttribute('data-vmu-tip', 'Массовые операции');
     btn.innerHTML = `<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h14M3 10h10M3 14h6"/></svg>`;
-    btn.addEventListener('click', async () => {
+    btn.addEventListener('click', () => {
       hideDlTooltip();
-      if (document.getElementById('vmu-massop-confirm')) return;
-      const confirmed = await vmuConfirmMassOpsLaunch(btn);
-      if (confirmed) openBulkOpsPanel();
+      openBulkOpsPanel();
     });
     group.insertBefore(btn, uploadBtn);
   }
@@ -8878,8 +11188,8 @@
     scBtn.id = 'vmu-toolbar-sc-btn';
     scBtn.className = uploadBtn.className;
     matchNativeButtonBox(scBtn, uploadBtn);
-    scBtn.setAttribute('aria-label', 'Скачать с SoundCloud');
-    scBtn.setAttribute('data-vmu-tip', 'Скачать с SoundCloud');
+    scBtn.setAttribute('aria-label', 'Скачать с SoundCloud или Deezer');
+    scBtn.setAttribute('data-vmu-tip', 'Скачать с SoundCloud или Deezer');
     scBtn.innerHTML = ICON_SOUNDCLOUD;
     scBtn.addEventListener('click', () => { hideDlTooltip(); toggleSoundCloud(); });
     group.insertBefore(scBtn, gearBtn);
@@ -10116,11 +12426,12 @@
 
   // Opens VK's own upload dialog and waits until injected.js can see the
   // native file input it hands the batch to.
-  async function bulkalbOpenUploadDialog() {
+  async function bulkalbOpenUploadDialog(expectedUrl) {
     for (let i = 0; i < 40; i++) {
+      if (expectedUrl && location.href !== expectedUrl) return false;
       if (document.querySelector('[data-vmu-vk="1"]')) return true;
       if (i % 10 === 0) {
-        const btn = document.querySelector('[data-testid="AudioCatalogUploadAudioAction"]');
+        const btn = getToolbarAnchor()?.uploadBtn;
         if (btn && !getUploadDialog()) btn.click();
       }
       await sleep(300);
@@ -10169,7 +12480,7 @@
     if (!await bulkalbOpenUploadDialog()) throw new Error('Не удалось открыть диалог загрузки VK');
     return new Promise(resolve => {
       const h = e => {
-        if (e.source !== window || e.data?.type !== 'VK_HANDOFF_DISPATCHED') return;
+        if (e.source !== window || e.data?.type !== 'VK_HANDOFF_DISPATCHED' || e.data.batchId) return;
         window.removeEventListener('message', h);
         clearTimeout(t);
         resolve(!!e.data.ok);
@@ -11820,7 +14131,6 @@
   }
 
   function buildCheckResultPanel({ entries, present, missing, pageTracks }) {
-    document.getElementById('vmu-check-panel')?._vmuCleanup?.();
     document.getElementById('vmu-check-panel')?.remove();
     const pageCount = pageTracks.length;
 
@@ -11989,13 +14299,7 @@
     document.body.appendChild(panel);
     makePanelDraggable(panel, head);
 
-    positionCheckPanel();
-    const onResize = () => positionCheckPanel();
-    window.addEventListener('resize', onResize);
-    panel._vmuCleanup = () => window.removeEventListener('resize', onResize);
-
     head.querySelector('.vmu-check-close').addEventListener('click', () => {
-      panel._vmuCleanup();
       panel.remove();
     });
   }
@@ -12294,7 +14598,8 @@
   // register visually before the page tears down.
   function reloadAfterBatchIfNeeded() {
     setBlockAudioHide(false);
-    setTimeout(() => location.reload(), 1500);
+    autoPlaylistRefreshPending = true;
+    scheduleAutoPlaylistRefresh();
   }
 
   // ─── Embed full UI into VK's native upload dialog ────────────────────────────
@@ -13467,8 +15772,9 @@
       tip = document.createElement('div');
       tip.id = 'vmu-tooltip';
       tip.setAttribute('role', 'tooltip');
-      document.body.appendChild(tip);
     }
+    const host = target.closest('dialog[open]') || document.body;
+    if (tip.parentElement !== host) host.appendChild(tip);
     tooltipMotion?.cancel();
     tip.textContent = text;
     tip.classList.add('vmu-tooltip-show');
@@ -13859,7 +16165,7 @@
     return list;
   }
 
-  async function collectCatalogPlaylists(onCount, shouldStop, onPlaysProgress) {
+  async function collectCatalogPlaylists(onCount, shouldStop, cardsById) {
     await waitForElement(PL_CELL_SEL, 10000);
     const cells = () => (document.querySelector(PL_LIST_BLOCK_SEL) || document).querySelectorAll(PL_CELL_SEL);
     await scrollUntilCountStable(() => cells().length, {
@@ -13867,8 +16173,7 @@
     });
     const seen = new Set();
     const out = [];
-    const cards = [...cells()];
-    for (const [index, cell] of cards.entries()) {
+    for (const cell of cells()) {
       if (shouldStop?.()) break;
       const id = cell.getAttribute('data-id') || '';
       const title = (cell.querySelector(PL_TITLE_SEL)?.textContent || '').replace(/\s+/g, ' ').trim();
@@ -13878,13 +16183,12 @@
       const tracks = counters[0]?.value;
       const count = tracks && !tracks.approximate ? tracks.count : null;
       const item = { id, title, url: `${location.origin}/music/playlist/${id}`, count };
-      if (onPlaysProgress) {
-        onPlaysProgress(index + 1, cards.length);
+      if (cardsById) {
+        cardsById.set(id, cell);
         const credits = cell.querySelectorAll(
           '[data-testid*="playlistitem_artist" i], [data-testid*="playlistitem_performer" i], a[href^="/artist/"], a[href^="/music/artist/"]',
         );
         item.artist = [...new Set([...credits].map(el => el.textContent.trim()).filter(Boolean))].join(', ');
-        item.plays = await plcReadCardPlays(cell, counters[1], shouldStop);
       }
       out.push(item);
     }
@@ -13977,7 +16281,7 @@
     trackFilter: 'all',   // all | issues | blocked | dupes | dupes-other
     sort: 'page',         // page | name-asc | name-desc | artist-asc | year-asc | year-desc | count-desc | count-asc
     group: 'none',        // none | year | letter
-    showTracks: true, showLinks: true, marks: true, dupeWhere: true, numbering: true,
+    showTracks: true, showLinks: true, showPlays: false, marks: true, dupeWhere: true, numbering: true,
   };
 
   function plcParsePlayCount(text, labeled = false) {
@@ -14330,7 +16634,8 @@
         }
       }
       if (body.length) blockGap();
-      lines.push(`${pl.title} — ${plcPlayLabel(pl.plays)}${view.showLinks ? ` - ${pl.url}` : ''}`);
+      const plays = view.showPlays ? ` — ${plcPlayLabel(pl.plays)}` : '';
+      lines.push(`${pl.title}${plays}${view.showLinks ? ` - ${pl.url}` : ''}`);
       if (body.length) lines.push(...body, '');
     };
     if (selection.groups) {
@@ -14343,7 +16648,7 @@
       for (const it of selection.items) renderItem(it);
     }
     while (lines.length && lines[lines.length - 1] === '') lines.pop();
-    if (selection.items.length) lines.push('', ...plcPlaySummary(selection.items));
+    if (view.showPlays && selection.items.length) lines.push('', ...plcPlaySummary(selection.items));
     return { text: lines.join('\n'), playlistCount: selection.items.length, trackCount };
   }
   // PLC-PURE-END
@@ -14421,8 +16726,9 @@
   // auto-mode circuit breaker trips a call or two early/late, never wrong
   // results. onProgress gets a 4th argument (the other playlists currently in
   // flight) that callers may ignore.
-  async function plcScanTracks(playlists, { method, token, concurrency, onProgress }) {
-    const todo = playlists.filter(plcNeedsWork);
+  async function plcScanTracks(playlists, { method, token, concurrency, onProgress,
+    fetchTracks = plcFetchPlaylistTracks, shouldRead = plcNeedsWork }) {
+    const todo = playlists.filter(shouldRead);
     const startHref = location.href;
     const stopped = () => token.cancel || location.href !== startHref;
     const n = Math.max(1, Math.min(16, Math.floor(concurrency) || 1));
@@ -14444,7 +16750,8 @@
         // go straight to the window route for the rest instead of paying a
         // failed attempt on every remaining playlist. One success resets it.
         const effective = method === 'auto' && apiFailStreak >= 3 ? 'window' : method;
-        const res = await plcFetchPlaylistTracks(pl, effective);
+        const res = await fetchTracks(pl, effective);
+        if (stopped()) return;
         if (effective !== 'window') apiFailStreak = res.apiFailed ? apiFailStreak + 1 : 0;
         pl.tried = { api: !!(pl.tried && pl.tried.api) || !!res.tried?.api, window: !!(pl.tried && pl.tried.window) || !!res.tried?.window };
         if (res.ok) {
@@ -14469,10 +16776,8 @@
     return { done, total: todo.length, stopped: stopped() };
   }
 
-  // The collector panel: the original copy-ready "НАЗВАНИЕ - ссылка" list, now
-  // with playlist listen totals and an optional track scan. Filters, sorting
-  // and grouping rebuild the preview and export together.
-  function showPlaylistCollectPanel(playlistsRaw) {
+  // Both reports use the same catalog, filters, and optional track scan.
+  function showPlaylistCollectPanel(playlistsRaw, cardsById) {
     syncVmuTheme();
     closePlaylistCollectPanel();
 
@@ -14501,6 +16806,14 @@
         <button type="button" class="vmu-check-close" id="vmu-plcollect-close" title="Закрыть">${ICON_CLOSE}</button>
       </div>
       <div class="vmu-bulkops-body vmu-plcollect-body">
+        <div class="vmu-mode-switch vmu-plc-modes" role="group" aria-label="Режим сбора плейлистов">
+          <button type="button" class="active" aria-pressed="true" id="vmu-plc-list-mode">Список плейлистов</button>
+          <button type="button" aria-pressed="false" id="vmu-plc-plays-mode">По прослушиваниям</button>
+        </div>
+        <div class="vmu-plc-row" id="vmu-plc-plays-controls" hidden>
+          <button type="button" id="vmu-plc-plays-btn" class="vmu-pick-btn">Собрать прослушивания</button>
+          <span class="vmu-plc-status" id="vmu-plc-plays-status" role="status"></span>
+        </div>
         <div class="vmu-plc-section vmu-plc-section-first">
           <div class="vmu-plc-row">
             <button type="button" id="vmu-plc-scan-btn" class="vmu-pick-btn"></button>
@@ -14585,7 +16898,7 @@
           </div>
         </div>
 
-        <textarea id="vmu-plcollect-text" class="vmu-plcollect-text" readonly spellcheck="false" wrap="off"></textarea>
+        <textarea id="vmu-plcollect-text" class="vmu-plcollect-text" aria-label="Результат сбора" readonly spellcheck="false" wrap="off"></textarea>
         <div class="vmu-plc-actions">
           <span class="vmu-plc-count" id="vmu-plc-count"></span>
           <button type="button" id="vmu-plcollect-copy" class="vmu-pick-btn">Копировать</button>
@@ -14599,12 +16912,21 @@
     const $ = sel => modal.querySelector(sel);
     modal.querySelectorAll('select.vmu-covered-select').forEach(s => vmuEnhanceSelect(s));
     const ta = $('#vmu-plcollect-text');
+    const listMode = $('#vmu-plc-list-mode');
+    const playsMode = $('#vmu-plc-plays-mode');
+    const playsControls = $('#vmu-plc-plays-controls');
+    const playsBtn = $('#vmu-plc-plays-btn');
+    const playsStatus = $('#vmu-plc-plays-status');
+    const copyBtn = $('#vmu-plcollect-copy');
+    const downloadBtn = $('#vmu-plc-download');
     const scanBtn = $('#vmu-plc-scan-btn');
     const statusEl = $('#vmu-plc-status');
     const bar = $('#vmu-plc-bar');
     const barFill = $('#vmu-plc-bar-fill');
     const readInt = el => { const v = parseInt(el.value, 10); return Number.isFinite(v) ? v : null; };
     let scanning = false;
+    let playsReady = false;
+    let playsSelected = false;
 
     const hasScanData = () => playlists.some(p => !!p.tracks);
 
@@ -14625,6 +16947,7 @@
         if (view.sort.startsWith('count-')) view.sort = 'page';
       }
       view.showLinks = $('#vmu-plc-showlinks').checked;
+      view.showPlays = playsSelected;
       view.showTracks = $('#vmu-plc-showtracks').checked;
       view.numbering = $('#vmu-plc-numbering').checked;
       view.marks = $('#vmu-plc-marks').checked;
@@ -14645,11 +16968,57 @@
       readView();
       const selection = plcSelect(playlists, view);
       const { text, playlistCount, trackCount } = plcBuildText(selection, view);
-      ta.value = text;
+      ta.value = playsSelected && !playsReady ? '' : text;
+      copyBtn.disabled = downloadBtn.disabled = !ta.value;
       const parts = [`Показано плейлистов: ${nf(playlistCount)} из ${nf(playlists.length)}`];
       if (hasScanData() && view.showTracks) parts.push(`треков: ${nf(trackCount)}`);
       $('#vmu-plc-count').textContent = parts.join(' · ');
       syncAvailability();
+    }
+
+    function selectMode(withPlays) {
+      playsSelected = withPlays;
+      listMode.classList.toggle('active', !withPlays);
+      playsMode.classList.toggle('active', withPlays);
+      listMode.setAttribute('aria-pressed', String(!withPlays));
+      playsMode.setAttribute('aria-pressed', String(withPlays));
+      playsControls.hidden = !withPlays;
+      refresh();
+      ta.scrollTop = ta.scrollLeft = 0;
+    }
+
+    async function runPlaysScan() {
+      const startHref = location.href;
+      const stopped = () => !modal.isConnected || location.href !== startHref;
+      const results = [];
+      playsBtn.disabled = true;
+      try {
+        const catalog = document.querySelector(PL_LIST_BLOCK_SEL) || document;
+        for (const cell of catalog.querySelectorAll(PL_CELL_SEL)) {
+          const id = cell.getAttribute('data-id');
+          if (cardsById.has(id)) cardsById.set(id, cell);
+        }
+        for (const [index, pl] of playlists.entries()) {
+          if (stopped()) return;
+          if (index === 0 || index % 10 === 0) {
+            playsStatus.textContent = `Собираем: ${nf(index)} из ${nf(playlists.length)}`;
+          }
+          const cell = cardsById.get(pl.id);
+          const plays = cell ? await plcReadCardPlays(cell, plcCellCounters(cell)[1], stopped) : null;
+          results.push(plays);
+        }
+        if (stopped()) return;
+        playlists.forEach((pl, index) => { pl.plays = results[index]; });
+        playsReady = true;
+        playsBtn.textContent = 'Обновить прослушивания';
+        const known = results.filter(Boolean).length;
+        playsStatus.textContent = `Данные есть для ${nf(known)} из ${nf(playlists.length)} плейлистов`;
+        if (playsSelected) refresh();
+      } catch (err) {
+        if (!stopped()) playsStatus.textContent = 'Ошибка: ' + (err?.message || err);
+      } finally {
+        playsBtn.disabled = false;
+      }
     }
 
     function updateScanUi() {
@@ -14666,7 +17035,7 @@
       }
       if (scanning) return;
       if (!hasScanData()) {
-        statusEl.textContent = 'Треки не собраны — в тексте только названия и ссылки. Сбор читает каждый плейлист и находит недоступные треки и дубли между плейлистами.';
+        statusEl.textContent = 'Сбор треков помогает найти недоступные записи и дубли между плейлистами.';
         return;
       }
       const bits = [
@@ -14741,6 +17110,9 @@
       if ($('#vmu-plc-sort').value.startsWith('count-')) $('#vmu-plc-sort').value = 'page';
     }
 
+    listMode.addEventListener('click', () => selectMode(false));
+    playsMode.addEventListener('click', () => selectMode(true));
+    playsBtn.addEventListener('click', runPlaysScan);
     scanBtn.addEventListener('click', runScan);
     $('#vmu-plc-reset').addEventListener('click', () => {
       resetScan();
@@ -14753,9 +17125,10 @@
     modal.addEventListener('input', scheduleRefresh);
     modal.addEventListener('change', scheduleRefresh);
 
-    const copyBtn = $('#vmu-plcollect-copy');
     copyBtn.addEventListener('click', async () => {
+      refresh();
       const text = ta.value;
+      if (!text) return;
       let ok = false;
       try { await navigator.clipboard.writeText(text); ok = true; } catch {}
       if (!ok) {
@@ -14765,12 +17138,14 @@
       copyBtn.textContent = ok ? '✓ Скопировано' : 'Нажмите Ctrl+C';
       setTimeout(() => { if (copyBtn.isConnected) copyBtn.textContent = 'Копировать'; }, 1500);
     });
-    $('#vmu-plc-download').addEventListener('click', () => {
+    downloadBtn.addEventListener('click', () => {
+      refresh();
+      if (!ta.value) return;
       const blob = new Blob([ta.value], { type: 'text/plain;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       const owner = (playlists[0]?.id || '').split('_')[0];
-      a.href = url; a.download = `playlists${owner ? '_' + owner : ''}.txt`;
+      a.href = url; a.download = `playlists${owner ? '_' + owner : ''}${playsSelected ? '_plays' : ''}.txt`;
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 4000);
     });
@@ -14795,14 +17170,11 @@
     const navigatedAway = () => location.href !== startHref;
     showProgressToast('Собираем плейлисты…', { id: PL_COLLECT_TOAST_ID });
     try {
+      const cardsById = new Map();
       const playlists = await collectCatalogPlaylists(
         n => showProgressToast(`Собираем плейлисты… найдено ${n}`, { id: PL_COLLECT_TOAST_ID }),
         navigatedAway,
-        (done, total) => {
-          if (done === 1 || done === total || done % 10 === 0) {
-            showProgressToast(`Собираем прослушивания… ${done} из ${total}`, { id: PL_COLLECT_TOAST_ID });
-          }
-        }
+        cardsById,
       );
       if (navigatedAway()) {
         document.getElementById(PL_COLLECT_TOAST_ID)?.remove();
@@ -14810,7 +17182,7 @@
         showProgressToast('Плейлисты на странице не найдены', { id: PL_COLLECT_TOAST_ID, kind: 'error' });
       } else {
         showProgressToast(`Готово — плейлистов: ${playlists.length}`, { id: PL_COLLECT_TOAST_ID, kind: 'done' });
-        showPlaylistCollectPanel(playlists);
+        showPlaylistCollectPanel(playlists, cardsById);
       }
     } catch (err) {
       showProgressToast('Ошибка: ' + (err?.message || err), { id: PL_COLLECT_TOAST_ID, kind: 'error' });
@@ -15784,7 +18156,7 @@
   restoreVkTestIds(true);
   // a stamp of which build of this file the browser actually loaded, so a
   // page check can tell a reloaded extension from a stale one
-  document.documentElement.setAttribute('data-vmu-build', '2026-11-28-autoplaylist');
+  document.documentElement.setAttribute('data-vmu-build', '2026-11-29-bulk-resume');
   injectPlaylistCollectButton();
   injectPlaylistViewActions();
 
@@ -15792,12 +18164,12 @@
     restoreVkTestIds(true);
     // SPA navigation: reset state
     if (location.href !== lastHref) {
+      const bulkEditor = document.getElementById('vmu-bulk-editor');
+      const bulkChangePanel = document.querySelector('.vmu-bulk-changes[open]');
+      if (bulkEditor?.open && bulkEditor.dataset.page !== location.pathname && !bulkChangePanel) bulkEditor.close();
       lastHref = location.href;
       _pendingDupesPlaylist = null;
       fileQueue = [];
-      autoPlaylistClaimed = false;
-      autoPlaylistRunning = false;
-      autoPlaylistQueue = [];
       isProcessing = false;
       uploadDoneCallbacks.clear();
       uploadingItemsByName.clear();
@@ -15891,4 +18263,237 @@
       onPageMutated();
     }, 250);
   }).observe(document.body, { childList: true, subtree: true });
+
+  const WORKER_BUTTONS = 'button, [role="button"], [role="menuitem"], [role="tab"], [role="switch"], a[href], input[type="button"], input[type="submit"], input[type="reset"], input[type="image"], summary';
+  const WORKER_UPLOAD_STATE = 'vmu-worker-upload-result-v1';
+  const workerControlIds = new WeakMap();
+  const workerControls = new Map();
+  const workerPanels = new Map([
+    ['bulk-albums', openBulkAlbumsPanel], ['playlist-maker', openPlaylistMakerPanel],
+    ['playlist-order', openPlaylistOrderPanel], ['bulk-ops', openBulkOpsPanel],
+    ['puerrito-catalog', openPuerritoCatalogPanel],
+    ['settings', () => { if (!document.getElementById('vmu-settings-modal')) toggleSettings(); }],
+  ]);
+  const workerApiActions = [
+    'tab.list', 'tools.list', 'tool.open', 'button.list', 'button.click', 'input.list',
+    'input.set', 'input.files', 'upload.open', 'upload.submit', 'upload.status',
+    'playlist.list', 'playlist.tracks', 'playlist.create',
+  ];
+
+  function workerReadUpload() {
+    try { return JSON.parse(sessionStorage.getItem(WORKER_UPLOAD_STATE) || 'null'); }
+    catch { return null; }
+  }
+
+  function workerRememberUpload(tracker) {
+    const stored = workerReadUpload();
+    const rows = stored?.batchId === tracker.workerBatchId ? stored.rows : [];
+    for (const row of tracker.rows) {
+      const position = tracker.workerPositions?.[row.index] ?? row.index;
+      rows[position] = { name: row.file.name, state: row.state, reason: row.reason };
+    }
+    const state = JSON.stringify({ batchId: tracker.workerBatchId, trackerId: tracker.id, rows });
+    if (state === tracker.workerUploadSnapshot) return;
+    try {
+      sessionStorage.setItem(WORKER_UPLOAD_STATE, state);
+      tracker.workerUploadSnapshot = state;
+    } catch {}
+  }
+
+  function workerControlVisible(element) {
+    return element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+      && !element.closest('[inert]');
+  }
+
+  function workerControlLabel(element) {
+    const inputLabel = element.matches('input[type=button], input[type=submit], input[type=reset]')
+      ? element.value : '';
+    return (element.getAttribute('aria-label') || element.title ||
+      element.labels?.[0]?.textContent || inputLabel ||
+      element.textContent || element.getAttribute('placeholder') || '').trim().replace(/\s+/g, ' ').slice(0, 180);
+  }
+
+  function workerListControls(selector, allowHidden = false) {
+    for (const [id, control] of workerControls) {
+      if (!control.isConnected) workerControls.delete(id);
+    }
+    return [...document.querySelectorAll(selector)]
+      .filter(control => workerControlVisible(control) || allowHidden && control.type === 'file')
+      .slice(0, 1500)
+      .map(control => {
+        let handle = workerControlIds.get(control);
+        if (!handle) {
+          handle = crypto.randomUUID();
+          workerControlIds.set(control, handle);
+        }
+        workerControls.set(handle, control);
+        return {
+          handle, id: control.id || null, testId: control.getAttribute('data-testid'),
+          label: workerControlLabel(control), type: control.type || control.tagName.toLowerCase(),
+          disabled: control.matches(':disabled') || control.getAttribute('aria-disabled') === 'true',
+        };
+      });
+  }
+
+  function workerFindControl(args, selector, allowHidden = false) {
+    let candidates;
+    if (args.handle) {
+      candidates = [workerControls.get(args.handle)];
+    } else if (args.selector) {
+      candidates = [...document.querySelectorAll(args.selector)];
+    } else if (typeof args.label === 'string') {
+      candidates = [...document.querySelectorAll(selector)].filter(control => workerControlLabel(control) === args.label);
+    } else {
+      throw new Error('Укажи handle, selector или точную подпись label.');
+    }
+    const matches = candidates.filter(control => control?.isConnected && control.matches(selector)
+      && (workerControlVisible(control) || allowHidden));
+    if (matches.length !== 1) throw new Error(matches.length ? 'Найдено несколько элементов. Укажи handle.' : 'Элемент не найден.');
+    const [control] = matches;
+    if (control.matches(':disabled') || control.getAttribute('aria-disabled') === 'true') {
+      throw new Error('Элемент сейчас недоступен.');
+    }
+    return control;
+  }
+
+  async function workerReadFiles(message) {
+    const { args, fileToken, profile } = message;
+    if (!Array.isArray(args.files) || !args.files.length || args.files.length > 200) {
+      throw new Error('Передай пути к файлам через API воркера.');
+    }
+    const files = [];
+    for (const item of args.files) {
+      if (!/^\/extension\/files\/[0-9a-f]{32}\/\d{1,3}$/.test(item.url)) {
+        throw new Error('Некорректный адрес файла.');
+      }
+      const parts = [];
+      let start = 0;
+      let total;
+      do {
+        const chunk = await chrome.runtime.sendMessage({
+          type: 'VMU_WORKER_FILE_CHUNK', url: item.url, start, token: fileToken, profile,
+        });
+        if (!chunk?.ok) throw new Error('Не удалось получить файл · ' + (chunk?.error || 'нет ответа'));
+        const bytes = Uint8Array.from(atob(chunk.base64), char => char.charCodeAt(0));
+        if (!bytes.length || chunk.total > 200 * 1024 * 1024 || start + bytes.length > chunk.total
+            || total !== undefined && total !== chunk.total) throw new Error('Размер файла изменился.');
+        parts.push(bytes);
+        start += bytes.length;
+        total = chunk.total;
+      } while (start < total);
+      files.push(new File(parts, item.name, { type: item.type || '' }));
+    }
+    return files;
+  }
+
+  async function runWorkerApi(message) {
+    const args = message.args || {};
+    switch (message.action) {
+      case 'tools.list':
+        return { actions: workerApiActions, panels: [...workerPanels.keys()] };
+      case 'tool.open': {
+        const open = workerPanels.get(args.name);
+        if (!open) throw new Error('Неизвестный инструмент. Используй tools.list.');
+        await open();
+        return { opened: args.name };
+      }
+      case 'button.list':
+        return workerListControls(WORKER_BUTTONS);
+      case 'button.click': {
+        const button = workerFindControl(args, args.selector ? '*' : WORKER_BUTTONS);
+        if (typeof button.click !== 'function') throw new Error('Для этого элемента выбери ближайшую кнопку.');
+        button.click();
+        return { clicked: true };
+      }
+      case 'input.list':
+        return workerListControls('input:not([type=hidden]), textarea, select', true);
+      case 'input.set': {
+        const control = workerFindControl(args, 'input:not([type=file]):not([type=hidden]):not([type=password]), textarea, select');
+        if (control.readOnly) throw new Error('Поле доступно только для чтения.');
+        if (control.type === 'checkbox' || control.type === 'radio') {
+          if (typeof args.value !== 'boolean') throw new Error('Ожидается true или false.');
+          if (control.checked !== args.value) {
+            if (control.type === 'radio' && !args.value) throw new Error('Выбери другую радиокнопку.');
+            control.click();
+          }
+          return { checked: control.checked };
+        }
+        if (typeof args.value !== 'string') throw new Error('Ожидается строковое значение.');
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(control), 'value').set.call(control, args.value);
+        control.dispatchEvent(new Event('input', { bubbles: true }));
+        control.dispatchEvent(new Event('change', { bubbles: true }));
+        return { set: true };
+      }
+      case 'input.files': {
+        const control = workerFindControl(args, 'input[type=file]', true);
+        const files = await workerReadFiles(message);
+        if (!control.isConnected || control.disabled) throw new Error('Поле выбора файлов больше недоступно.');
+        if (files.length > 1 && !control.multiple) throw new Error('Это поле принимает только один файл.');
+        const transfer = new DataTransfer();
+        for (const file of files) transfer.items.add(file);
+        control.files = transfer.files;
+        control.dispatchEvent(new Event('change', { bubbles: true }));
+        return { selected: files.length };
+      }
+      case 'upload.open':
+        if (!await bulkalbOpenUploadDialog(location.href)) throw new Error('Не удалось открыть окно загрузки ВК.');
+        return { opened: true };
+      case 'upload.submit': {
+        if (nativeUploadTracker?.preparing || nativeUploadTracker?.rows.some(row => NATIVE_UPLOAD_ACTIVE.has(row.state))) {
+          throw new Error('Загрузка уже выполняется.');
+        }
+        if (!await bulkalbOpenUploadDialog(location.href)) throw new Error('Не удалось открыть окно загрузки ВК.');
+        const files = await workerReadFiles(message);
+        await handoffFilesNatively(files, null, {
+          autoPlaylist: args.autoPlaylist === true, workerBatchId: message.commandId,
+        });
+        if (!nativeUploadTracker?.handedOff) throw new Error('Файлы не переданы в окно ВК.');
+        return { submitted: files.length, trackerId: nativeUploadTracker.id, batchId: message.commandId };
+      }
+      case 'upload.status':
+        if (args.batchId) {
+          const result = workerReadUpload();
+          return result?.batchId === args.batchId ? result : null;
+        }
+        return nativeUploadTracker ? {
+          id: nativeUploadTracker.id,
+          rows: nativeUploadTracker.rows.map(row => ({ name: row.file.name, state: row.state, reason: row.reason })),
+        } : null;
+      case 'playlist.list':
+        return scanAllOwnerPlaylists();
+      case 'playlist.tracks':
+        return scanPlaylistTracksOnPage();
+      case 'playlist.create': {
+        const ownerId = getVkUserId();
+        if (!ownerId || String(args.ownerId) !== String(ownerId)
+          || typeof args.title !== 'string' || !args.title.trim()
+          || !Array.isArray(args.audioIds) || !args.audioIds.length
+          || !args.audioIds.every(id => typeof id === 'string' && /^-?\d+_\d+$/.test(id))
+          || new Set(args.audioIds).size !== args.audioIds.length) {
+          throw new Error('Укажи владельца открытой страницы, название и уникальные ID треков.');
+        }
+        const created = await pageCall('VK_CREATE_PLAYLIST', 'VK_PLAYLIST_CREATED', {
+          reqId: crypto.randomUUID(), ownerId, title: args.title.slice(0, 255),
+          description: String(args.description || '').slice(0, 1000), audioIds: args.audioIds,
+        }, 300000, 'reqId');
+        return { ownerId: created.ownerId, playlistId: created.playlistId, selectedCount: created.selectedCount };
+      }
+      default:
+        throw new Error('Неизвестная команда. Используй tools.list.');
+    }
+  }
+
+  chrome.runtime.onMessage.addListener((message, sender, reply) => {
+    if (message?.type !== 'VMU_WORKER_API' || sender.id !== chrome.runtime.id || sender.tab
+        || (sender.url && sender.url !== chrome.runtime.getURL('background.js'))) return;
+    if (!/^\/(?:audio(?:s(?:-?\d+)?|Default)?|music)(?:\/|$)/.test(location.pathname)) {
+      reply({ ok: false, error: 'Открой страницу музыки ВК.' });
+      return;
+    }
+    runWorkerApi(message).then(value => reply({ ok: true, value }),
+      error => reply({ ok: false, error: error.message || String(error) }));
+    return true;
+  });
+
+  void resumeNativeUploadRetry();
 })();

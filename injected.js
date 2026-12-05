@@ -817,18 +817,18 @@
           origFetch(redirectUrl, { method: 'GET', credentials: 'include' })
             .then(resp => {
               trace('[VMU UPLOAD] redirect commit status=' + resp.status);
-              window.postMessage({ type: 'VK_UPLOAD_DONE', response: uploadResponseText, fileName }, '*');
+              window.postMessage({ type: 'VK_UPLOAD_DONE', response: uploadResponseText, fileName, trackId }, '*');
             })
             .catch(err => {
               trace('[VMU UPLOAD] redirect commit failed: ' + err.message);
               // Still resolve — the upload itself succeeded, even if the commit
               // navigation failed the row UI shouldn't hang forever.
-              window.postMessage({ type: 'VK_UPLOAD_DONE', response: uploadResponseText, fileName }, '*');
+              window.postMessage({ type: 'VK_UPLOAD_DONE', response: uploadResponseText, fileName, trackId }, '*');
             });
           return;
         }
         trace('[VMU UPLOAD] v2 upload ok sha=' + sha + ' (VK UI will commit)');
-        window.postMessage({ type: 'VK_UPLOAD_DONE', response: uploadResponseText, fileName }, '*');
+        window.postMessage({ type: 'VK_UPLOAD_DONE', response: uploadResponseText, fileName, trackId }, '*');
         return;
       }
     } catch {}
@@ -999,7 +999,7 @@
     }
     if (isAudioSaveUrl(url)) {
       this.addEventListener('load', () => observeAudioSave(body, this.responseText, this.status));
-      this.addEventListener('error', () => reportAudioSave(audioSaveHash(body), { error: true, errorMsg: 'Сетевая ошибка при сохранении записи.' }));
+      this.addEventListener('error', () => reportAudioSave(audioSaveHash(body), { unconfirmedMsg: 'Связь с ВК оборвалась при сохранении. Результат не подтверждён.' }));
     }
 
     // Capture hashes from VK's own al_audio.php calls
@@ -1064,7 +1064,6 @@
   const origFetch = window.fetch;
   window.fetch = async function (...args) {
     const url = typeof args[0] === 'string' ? args[0] : (args[0]?.url || '');
-
     const isUploadUrl = isVkUploadUrl(url, args[1]?.body);
     if (isUploadUrl) {
       const request = args[0];
@@ -1108,7 +1107,7 @@
       ? args[0].clone().text().catch(() => null)
       : Promise.resolve(args[1]?.body);
     const result = await origFetch.apply(this, args).catch(err => {
-      if (save) saveBody.then(body => reportAudioSave(audioSaveHash(body), { error: true, errorMsg: 'Сетевая ошибка при сохранении записи.' }));
+      if (save) saveBody.then(body => reportAudioSave(audioSaveHash(body), { unconfirmedMsg: 'Связь с ВК оборвалась при сохранении. Результат не подтверждён.' }));
       throw err;
     });
 
@@ -1315,6 +1314,7 @@
       case 'VK_HANDOFF_FILES': {
         const batchId = e.data.batchId;
         const items = e.data.items || [];
+        const trackIds = items.map(item => item.trackId).filter(Boolean);
         if (batchId) {
           namedUploadTracks = new Map();
           uploadTracksById = new Map();
@@ -1347,12 +1347,12 @@
               input.dispatchEvent(new Event('change', { bubbles: true }));
             }
             console.log('[VMU HANDOFF] dispatched change on native input');
-            window.postMessage({ type: 'VK_HANDOFF_DISPATCHED', ok: true, batchId }, '*');
+            window.postMessage({ type: 'VK_HANDOFF_DISPATCHED', ok: true, batchId, trackIds }, '*');
           } else if (tries++ < 15) {
             setTimeout(tryInject, 200);
           } else {
             console.log('[VMU HANDOFF] no native input found — giving up');
-            window.postMessage({ type: 'VK_HANDOFF_DISPATCHED', ok: false, batchId }, '*');
+            window.postMessage({ type: 'VK_HANDOFF_DISPATCHED', ok: false, batchId, trackIds }, '*');
           }
         })();
         break;
@@ -1510,7 +1510,7 @@
       }
 
       case 'VK_CREATE_PLAYLIST': {
-        const { title, description, trackNames, audioIds, coverBuf, reqId } = e.data;
+        const { title, description, trackNames, audioIds, coverBuf, reqId, ownerId } = e.data;
         // Cover as a File object, passed straight through the call chain
         // (not a shared window global) — two overlapping VK_CREATE_PLAYLIST
         // calls used to clobber each other's window.__vmuPendingCover, so
@@ -1523,7 +1523,7 @@
         // a second VK_CREATE_PLAYLIST arriving before this one finishes
         // waits its turn instead of running createPlaylistViaUI concurrently.
         __playlistCreationQueue = __playlistCreationQueue
-          .then(() => createPlaylistViaUI(title, description, trackNames || [], coverFile, audioIds || null))
+          .then(() => createPlaylistViaUI(title, description, trackNames || [], coverFile, audioIds || null, ownerId))
           .then(r => window.postMessage({ type: 'VK_PLAYLIST_CREATED', ok: true, reqId, ...r }, '*'))
           .catch(err => { window.postMessage({ type: 'VK_PLAYLIST_CREATED', ok: false, reqId, error: err.message }, '*'); });
         break;
@@ -1550,9 +1550,9 @@
       // findTracksInCommunityListDryRun above for why: content.js needs to
       // show the user a review panel before any track gets ticked).
       case 'VK_FIND_TRACKS_IN_COMMUNITY': {
-        const { playlistId, trackNames, reqId } = e.data;
+        const { ownerId, playlistId, trackNames, reqId } = e.data;
         (async () => {
-          const dialog = await openAddTracksPicker(playlistId);
+          const dialog = await openAddTracksPicker(playlistId, ownerId, { reuseEditor: true });
           return findTracksInCommunityListDryRun(dialog, trackNames || []);
         })()
           .then(({ matches, unmatched }) => window.postMessage({ type: 'VK_FIND_TRACKS_IN_COMMUNITY_DONE', ok: true, reqId, matches, unmatched }, '*'))
@@ -1586,10 +1586,22 @@
       }
 
       case 'VKD_OPEN_PLAYLIST_EDITOR': {
-        const { ownerId, playlistId, reqId } = e.data;
-        openPlaylistEditor(ownerId, playlistId)
+        const { ownerId, playlistId, reqId, allowStandalone } = e.data;
+        openPlaylistEditor(ownerId, playlistId, { allowStandalone: allowStandalone === true })
           .then(result => window.postMessage({ type: 'VKD_PLAYLIST_EDITOR_OPENED', reqId, ok: true, ...result }, '*'))
           .catch(err => window.postMessage({ type: 'VKD_PLAYLIST_EDITOR_OPENED', reqId, ok: false, error: err.message }, '*'));
+        break;
+      }
+
+      case 'VMU_RETURN_TO_AUDIO_CATALOG': {
+        const { ownerId, reqId } = e.data;
+        if (!/^-\d+$/.test(ownerId) || !location.pathname.startsWith('/music/playlist/' + ownerId + '_') ||
+          typeof window.nav?.go !== 'function') {
+          window.postMessage({ type: 'VMU_RETURN_TO_AUDIO_CATALOG_DONE', reqId, ok: false }, '*');
+          break;
+        }
+        window.nav.go('/audios' + ownerId);
+        window.postMessage({ type: 'VMU_RETURN_TO_AUDIO_CATALOG_DONE', reqId, ok: true }, '*');
         break;
       }
 
@@ -2403,11 +2415,12 @@
     return { clientId: tokenKey.split(':')[0], access_token };
   }
 
-  async function vkApiFetch(method, params) {
+  async function vkApiFetch(method, params, signal) {
     const auth = vkAuthParams();
     if (!auth) throw new Error('no_access_token');
     const res = await fetch(`https://web.api.vk.ru/method/${method}?v=5.285&client_id=${auth.clientId}`, {
       method: 'POST',
+      signal,
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ ...params, access_token: auth.access_token }).toString(),
     });
@@ -2491,15 +2504,18 @@
 
   function getEditPlaylistBox() {
     const boxes = [...document.querySelectorAll('.popup_box_container')]
-      .filter(box => box.querySelector('.audio_pl_edit_box')?.checkVisibility());
+      .filter(box => box.querySelector('.audio_pl_edit_box')?.checkVisibility({ visibilityProperty: true, opacityProperty: true }));
     return boxes[boxes.length - 1] || null;
   }
 
-  async function waitForPlaylistEditor() {
+  async function waitForPlaylistEditor(mode) {
     const deadline = Date.now() + 8000;
     do {
-      const editor = getEditPlaylistBox()?.querySelector('.audio_pl_edit_box');
-      if (editor) return editor;
+      const box = getEditPlaylistBox();
+      const editor = box?.querySelector('.audio_pl_edit_box');
+      const name = editor?.querySelector('#ape_pl_name, input.ape_pl_input');
+      const isDraft = /^Создание нового плейлиста$/i.test(box?.querySelector('.box_title')?.textContent.trim() || '');
+      if (name?.checkVisibility() && (mode === 'create' ? isDraft : name.value.trim() && !isDraft)) return editor;
       await pause(100);
     } while (Date.now() < deadline);
     throw new Error('dialog_not_opened');
@@ -2518,6 +2534,9 @@
   async function savePlaylistEditor(editor) {
     const deadline = Date.now() + 5000;
     do {
+      if (!editor.isConnected || getEditPlaylistBox() !== editor.closest('.popup_box_container')) {
+        throw new Error('playlist_editor_changed');
+      }
       const button = findPlaylistSaveButton(editor);
       if (button && !button.disabled && button.getAttribute('aria-disabled') !== 'true') {
         button.click();
@@ -2561,26 +2580,87 @@
     return true;
   }
 
+  function decodeEntities(s) {
+    return String(s || '').replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos);/gi, (m, e) => {
+      if (e[0] === '#') {
+        const c = (e[1] === 'x' || e[1] === 'X') ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+        try { return String.fromCodePoint(c); } catch { return m; }
+      }
+      return { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }[e.toLowerCase()];
+    });
+  }
+
+  async function alAudioPost(act, params, signal) {
+    const res = await fetch('/al_audio.php?act=' + act, {
+      method: 'POST',
+      credentials: 'include',
+      signal,
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'XMLHttpRequest' },
+      body: new URLSearchParams({ act, al: '1', ...params }).toString(),
+    });
+    // VK's legacy endpoints answer in windows-1251
+    const text = new TextDecoder('windows-1251').decode(await res.arrayBuffer());
+    let json;
+    try { json = JSON.parse(text); } catch {}
+    const payload = json?.payload;
+    if (res.ok && Array.isArray(payload) && (payload[0] === 0 || payload[0] === '0')) return payload[1];
+    const code = payload?.[0];
+    const detail = typeof payload?.[1]?.[0] === 'string'
+      ? payload[1][0].replace(/<[^>]*>/g, ' ').trim().slice(0, 160)
+      : '';
+    const limited = res.status === 429 || [6, 9, 29].includes(Number(code)) ||
+      /flood|rate limit|too many|флуд|слишком много/i.test(detail);
+    const error = new Error(limited ? 'ВК ограничил частоту чтения' :
+      detail || (res.ok ? 'ВК не вернул треклист (' + (code ?? 'неизвестный ответ') + ')' : 'ВК вернул HTTP ' + res.status));
+    error.temporary = limited || res.status >= 500 || (res.ok && !Array.isArray(payload));
+    throw error;
+  }
+
+  // One playlist (-1 = the owner's whole audio list) as raw VK audio rows.
+  async function alLoadSection(targetOwnerId, playlistId, onPage, signal, accessHash = '') {
+    const rows = [];
+    let offset = 0;
+    for (;;) {
+      const params = {
+        claim: '0', offset: String(offset), owner_id: String(targetOwnerId),
+        playlist_id: String(playlistId), type: 'playlist', access_hash: accessHash, is_loading_all: '1',
+      };
+      const payload = await alAudioPost('load_section', params, signal);
+      const pl = payload && payload[0];
+      if (!pl || !Array.isArray(pl.list)) throw new Error('al_audio: no playlist in response');
+      for (const row of pl.list) rows.push(row);
+      if (onPage) onPage(rows.length, pl.totalCount);
+      if (!pl.hasMore || !pl.list.length) break;
+      const next = Number(pl.nextOffset);
+      if (!Number.isInteger(next) || next <= offset) throw new Error('al_audio: pagination stopped');
+      offset = next;
+    }
+    return rows;
+  }
+
   // Fetches a playlist's full current track list via a direct audio.get call
   // (vkApiFetch), paginating 250 at a time. Used both to resolve access_key
   // per track for reordering and, standalone, to read the playlist's track
   // list/order without touching the edit popup's DOM — see
   // fetchPlaylistTracksViaApi's comment for why the DOM path isn't reliable
   // there.
-  async function fetchFullPlaylistItems(ownerId, playlistId, accessHash) {
-    const base = { owner_id: ownerId, playlist_id: playlistId, count: 250, offset: 0 };
+  async function fetchFullPlaylistItems(ownerId, playlistId, accessHash, onProgress, signal) {
+    const base = { owner_id: ownerId, count: 250, offset: 0 };
+    if (playlistId != null) base.playlist_id = playlistId;
     if (accessHash) base.access_key = accessHash;
     const items = [];
     let first;
-    try { first = await vkApiFetch('audio.get', base); }
+    try { first = await vkApiFetch('audio.get', base, signal); }
     catch (e) { throw new Error('audio.get failed: ' + (e?.message || e)); }
     if (first && Array.isArray(first.items)) items.push(...first.items);
     const total = first?.count || items.length;
+    onProgress?.(items.length, total);
     for (let off = 250; off < total; off += 250) {
       try {
-        const page = await vkApiFetch('audio.get', { ...base, offset: off });
+        const page = await vkApiFetch('audio.get', { ...base, offset: off }, signal);
         if (page && Array.isArray(page.items)) items.push(...page.items);
-      } catch {}
+      } catch { signal?.throwIfAborted(); }
+      onProgress?.(items.length, total);
     }
     return items;
   }
@@ -2794,10 +2874,12 @@
 
   function findCreateBtn() {
     // Try by exact aria-label
-    let btn = document.querySelector('[aria-label="' + LBL_CREATE + '"]');
+    const btn = [...document.querySelectorAll('button[aria-label="' + LBL_CREATE + '"]')]
+      .find(button => button.checkVisibility({ visibilityProperty: true, opacityProperty: true }) && !button.disabled);
     if (btn) return btn;
     // Try by button text or partial aria-label match
     for (const b of document.querySelectorAll('button')) {
+      if (b.disabled || !b.checkVisibility({ visibilityProperty: true, opacityProperty: true })) continue;
       const lbl = b.getAttribute('aria-label') || '';
       const txt = b.textContent || '';
       if (lbl === LBL_CREATE || txt.trim() === LBL_CREATE) return b;
@@ -2851,7 +2933,9 @@
 
   function findCropSaveBtn(excludeBtns) {
     for (const btn of findCropSaveBtnCandidates()) {
-      if (!excludeBtns || !excludeBtns.has(btn)) return btn;
+      if (excludeBtns?.has(btn) || !btn.checkVisibility()) continue;
+      if (btn.closest('.popup_box_container, .box_layout')?.querySelector('.audio_pl_edit_box')) continue;
+      return btn;
     }
     return null;
   }
@@ -2861,26 +2945,35 @@
   // audioIds (optional, "ownerId_audioId" strings in the desired order): when
   // given, tracks are picked by exact id instead of by name — see
   // selectTracksByAudioIds. Omitted = the original name-matching behavior.
-  async function createPlaylistViaUI(title, description, trackNames, coverFile, audioIds) {
+  async function createPlaylistViaUI(title, description, trackNames, coverFile, audioIds, ownerId) {
+    if (ownerId != null) {
+      const owner = String(ownerId);
+      const playlistPageOwner = location.pathname.match(/^\/music\/playlist\/(-?\d+)_/)?.[1];
+      const catalogOwner = location.pathname.match(/^\/audios(-?\d+)\/?$/)?.[1];
+      if (getEditPlaylistBox()) throw new Error('playlist_editor_busy');
+      if (playlistPageOwner === owner && typeof window.nav?.go === 'function') {
+        window.nav.go('/audios' + owner);
+        for (let i = 0; i < 40 && location.pathname !== '/audios' + owner; i++) await pause(200);
+      } else if ((playlistPageOwner || catalogOwner || String(window.vk?.id || '')) !== owner) {
+        throw new Error('playlist_owner_changed');
+      }
+      if (playlistPageOwner && location.pathname !== '/audios' + owner) throw new Error('playlist_owner_changed');
+    }
+    const createBtn = await waitForCreateBtn(8000);
     // Exclude playlists already visible before creation, including namesakes.
     const preExistingIds = new Set(
       [...document.querySelectorAll('[data-testid="MusicPlaylistItem_Cell"][data-id]')]
         .map(c => c.getAttribute('data-id'))
     );
 
-    const createBtn = await waitForCreateBtn(8000);
-
+    if (getEditPlaylistBox()) throw new Error('playlist_editor_busy');
+    if (!title.trim()) throw new Error('playlist_title_empty');
     createBtn.click();
-    const dialog = await waitForPlaylistEditor();
-    const titleEl = dialog.querySelector('#ape_pl_name, input.ape_pl_input');
-    if (!titleEl) throw new Error('dialog_not_opened');
-    setVal(titleEl, title);
-
-    const descEl = dialog.querySelector('#ape_pl_description, textarea.ape_pl_input');
-    if (descEl) setVal(descEl, description);
+    const draft = await waitForPlaylistEditor('create');
+    const draftBox = draft.closest('.popup_box_container');
 
     if (coverFile) {
-      const coverEl = dialog.querySelector('.ape_cover, ._ape_cover');
+      const coverEl = draft.querySelector('.ape_cover, ._ape_cover');
       if (coverEl) {
         await new Promise((res) => {
           const afterFileSet = existingButtons => {
@@ -2894,7 +2987,7 @@
                 // Wait for crop to apply and cover thumbnail to update
                 let waitN = 0;
                 const waitT = setInterval(() => {
-                  const coverImg = dialog.querySelector('.ape_cover img, .ape_cover [style*="background"]');
+                  const coverImg = draftBox.querySelector('.ape_cover img, .ape_cover [style*="background"]');
                   if (coverImg || ++waitN >= 10) { clearInterval(waitT); res(); }
                 }, 500);
                 return;
@@ -2927,6 +3020,15 @@
         await pause(1000);
       }
     }
+    const dialog = await waitForPlaylistEditor('create');
+    if (dialog.closest('.popup_box_container') !== draftBox) throw new Error('playlist_editor_changed');
+    const titleEl = dialog.querySelector('#ape_pl_name, input.ape_pl_input');
+    const descEl = dialog.querySelector('#ape_pl_description, textarea.ape_pl_input');
+    if (descEl) setVal(descEl, description || '');
+    setVal(titleEl, title);
+    await pause(100);
+    if (!titleEl.isConnected || titleEl.value.trim() !== title.trim()) throw new Error('playlist_title_not_applied');
+
     let responseText = null;
     const onCapture = text => { responseText = text; };
     __savePlaylistCapture = onCapture;
@@ -3096,7 +3198,7 @@
       const current = location.pathname.replace(/\/$/, '');
       return current === path || current.startsWith(path + '_');
     };
-    const selector = '[data-testid="Action_Edit"]';
+    const selector = '#spa_layout_content [data-testid="Action_Edit"]';
     const previousButton = onTarget() ? null : document.querySelector(selector);
     if (!onTarget()) {
       if (typeof window.nav?.go !== 'function') return null;
@@ -3107,20 +3209,21 @@
       await pause(300);
       if (!onTarget()) continue;
       const btn = document.querySelector(selector);
-      if (btn && btn !== previousButton) return btn;
+      if (btn && btn !== previousButton && btn.checkVisibility()) return btn;
     }
     return null;
   }
 
-  async function openPlaylistEditor(ownerId, playlistId) {
+  async function openPlaylistEditor(ownerId, playlistId, { allowStandalone = false } = {}) {
     if (!/^-?\d+$/.test(ownerId) || !/^\d+$/.test(playlistId)) throw new Error('Некорректный ID плейлиста');
     if (getEditPlaylistBox()) throw new Error('Уже открыт диалог редактирования');
     const id = `${ownerId}_${playlistId}`;
     const cards = [...document.querySelectorAll(`[data-id="${id}"]:not([data-audio-id])`)];
     let button = findPlaylistEditButton(playlistId, ownerId);
     const card = cards.find(el => el.matches('[data-testid="MusicPlaylistItem_Cell"], .audio_pl_item, .audio_pl')) || cards[0];
+    if (!button && !card && allowStandalone) button = await openPlaylistPageEditButton(ownerId, playlistId);
     if (!button && !card) return { unavailable: 'card' };
-    const hover = !button;
+    const hover = !button && !!card;
     if (hover) {
       card.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
       card.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
@@ -3149,80 +3252,55 @@
     }
   }
 
-  async function openAddTracksPicker(playlistId, ownerId) {
-    // The caller usually knows the owner; the manual find flow doesn't, and
-    // there it is the community whose /audios… page this runs on.
-    const owner = ownerId ?? location.href.match(/audios(-?\d+)/)?.[1] ?? null;
+  async function openAddTracksPicker(playlistId, ownerId, { reuseEditor = false } = {}) {
+    const owner = ownerId ?? location.pathname.match(/audios(-?\d+)/)?.[1] ?? null;
+    const openEditor = getEditPlaylistBox()?.querySelector('.audio_pl_edit_box');
+    if (openEditor && !reuseEditor) throw new Error('playlist_editor_busy');
+    let dialog = openEditor;
 
-    // Same "APE state" staleness createPlaylistViaUI already works around
-    // before its own addTracksViaEditDialog call: VK's "Добавить
-    // аудиозаписи" picker reads an in-memory audio list that doesn't yet
-    // include tracks uploaded moments ago until the SPA refreshes — skip
-    // this and selectTracksFromCommunityList scans a stale list that will
-    // never contain the new tracks, no matter how long it scrolls. This is
-    // exactly the "doesn't find the track in time" race.
-    if (typeof window.nav?.reload === 'function') {
-      window.nav.reload();
-      await pause(3000);
-    }
-
-    // Short retry (the page has only just re-rendered), then the playlist's
-    // own page — not the old 12 s of waiting for a cell that was never going
-    // to be mounted.
-    let editBtn = null;
-    for (let i = 0; i < 5 && !editBtn; i++) {
-      if (i > 0) await pause(600);
-      editBtn = findPlaylistEditButton(playlistId, owner);
-    }
-    if (!editBtn) editBtn = await openPlaylistPageEditButton(owner, playlistId);
-    if (!editBtn) throw new Error('edit_button_not_found');
-
-    editBtn.click();
-    const dialog = await waitForPlaylistEditor();
-
-    // Give VK time to attach event handlers to the dialog
-    await pause(1000);
-
-    // ._ape_audio_item is NOT unique to the "add tracks" picker — verified
-    // live: the edit dialog's default view already renders the playlist's
-    // OWN current tracks using that exact same class, so it's always
-    // present from the moment the dialog opens, well before "Добавить
-    // аудиозаписи" is ever clicked. Treating its presence as "the picker is
-    // already open" (an earlier version of this code did, to avoid
-    // re-toggling an already-expanded panel shut) instead skipped the click
-    // outright every time, then immediately concluded no tracks matched
-    // against the playlist's own existing tracks and closed the dialog —
-    // exactly the "collapses before I can pick anything" symptom this is
-    // fixing. The dialog fully unmounts on close (verified live — a fresh
-    // editBtn.click() always starts from the collapsed view), so an
-    // unconditional click here is safe; no need to guard against
-    // re-collapsing a panel that's already open.
-    const baselineCount = dialog.querySelectorAll('._ape_audio_item').length;
-    const addAudiosBtn = dialog.querySelector('.ape_add_audios_btn');
-    if (!addAudiosBtn) throw new Error('add_audios_btn_not_found');
-    addAudiosBtn.click();
-
-    // The real "picker is open and loaded" signal is this search-view-only
-    // marker (verified live — absent in the default view, present the
-    // moment the picker renders) PLUS the item count actually growing past
-    // whatever the playlist's own existing tracks contributed to
-    // baselineCount — either alone can be misleading (the marker can mount
-    // a beat before the list finishes populating).
-    const opened = await (async () => {
-      // Measured live 2026-10: ~4 s from the click on a 16-track playlist;
-      // the old 6 s left almost no margin on a slower connection.
-      const deadline = Date.now() + 15000;
-      while (Date.now() < deadline) {
-        const hasMarker = !!dialog.querySelector('[data-testid="MusicPlaylist_EditModal_SearchTracks"]');
-        const grew = dialog.querySelectorAll('._ape_audio_item').length > baselineCount;
-        if (hasMarker && grew) return true;
-        await pause(150);
+    if (!dialog) {
+      // VK keeps the community catalog in memory until its SPA view refreshes.
+      if (typeof window.nav?.reload === 'function') {
+        window.nav.reload();
+        await pause(3000);
       }
-      return false;
-    })();
-    if (!opened) throw new Error('audio_item_list_not_found');
+      const button = findPlaylistEditButton(playlistId, owner) || await openPlaylistPageEditButton(owner, playlistId);
+      if (!button) throw new Error('edit_button_not_found');
+      if (getEditPlaylistBox()) throw new Error('playlist_editor_busy');
+      button.click();
+      try {
+        dialog = await waitForPlaylistEditor('edit');
+      } catch (err) {
+        // Some catalog pencils open the playlist viewer first. Prefer its
+        // exact edit action, or the playlist's standalone edit action.
+        if (err.message !== 'dialog_not_opened' || getEditPlaylistBox()) throw err;
+        const fallback = findPlaylistEditButton(playlistId, owner);
+        const next = fallback && fallback !== button ? fallback : await openPlaylistPageEditButton(owner, playlistId);
+        if (!next || next === button) throw err;
+        next.click();
+        dialog = await waitForPlaylistEditor('edit');
+      }
+    }
 
-    return dialog;
+    const addButton = dialog.querySelector('.ape_add_audios_btn');
+    if (!addButton) throw new Error('add_audios_btn_not_found');
+    const baseline = dialog.querySelector('._ape_audio_item');
+    if (addButton.checkVisibility()) addButton.click();
+
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline && dialog.isConnected) {
+      const dedicatedPicker = dialog.querySelector('[data-testid="MusicPlaylist_EditModal_SearchTracks"]');
+      const expandedPicker = !addButton.checkVisibility() &&
+        dialog.querySelector('#ape_add_audios_from_playlists_btn, .ape_add_pl_audios_btn')?.checkVisibility();
+      const first = dialog.querySelector('._ape_audio_item');
+      if ((expandedPicker || (dedicatedPicker?.checkVisibility() && first !== baseline)) && first?.checkVisibility()) return dialog;
+      await pause(150);
+    }
+    const box = dialog.closest('.popup_box_container');
+    if (!reuseEditor && box === getEditPlaylistBox()) {
+      box.querySelector('[data-testid="box_x_button"], .box_x_button')?.click();
+    }
+    throw new Error('audio_item_list_not_found');
   }
 
   async function addTracksToExistingPlaylistViaUI(ownerId, playlistId, trackNames, audioIds) {
@@ -3232,11 +3310,10 @@
       : await selectTracksFromCommunityList(dialog, trackNames);
     await pause(300);
 
-    const boxLayout = dialog.closest('.box_layout') || dialog.closest('.box_body')?.parentElement;
     if (!selectedCount) {
       // Nothing matched — close without saving rather than leave VK's own
       // dialog sitting open unattended, or save a no-op edit.
-      (boxLayout || dialog).querySelector('.box_x_button')?.click();
+      dialog.closest('.popup_box_container')?.querySelector('[data-testid="box_x_button"], .box_x_button')?.click();
       return 0;
     }
 
@@ -4225,50 +4302,6 @@
       return cur && cur.substr(0, 4) === 'http' ? cur : url;
     }
 
-    function decodeEntities(s) {
-      return String(s || '').replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos);/gi, (m, e) => {
-        if (e[0] === '#') {
-          const c = (e[1] === 'x' || e[1] === 'X') ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
-          try { return String.fromCodePoint(c); } catch { return m; }
-        }
-        return { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }[e.toLowerCase()];
-      });
-    }
-
-    async function alAudioPost(act, params) {
-      const res = await fetch('/al_audio.php?act=' + act, {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'XMLHttpRequest' },
-        body: new URLSearchParams({ act, al: '1', ...params }).toString(),
-      });
-      // VK's legacy endpoints answer in windows-1251
-      const text = new TextDecoder('windows-1251').decode(await res.arrayBuffer());
-      let json;
-      try { json = JSON.parse(text); } catch { throw new Error('al_audio: unparsable response'); }
-      if (!json || !Array.isArray(json.payload) || json.payload[0] !== 0) throw new Error('al_audio: request rejected');
-      return json.payload[1];
-    }
-
-    // One playlist (-1 = the owner's whole audio list) as raw VK audio rows.
-    async function alLoadSection(targetOwnerId, playlistId, onPage) {
-      const rows = [];
-      let offset = 0;
-      for (;;) {
-        const payload = await alAudioPost('load_section', {
-          claim: '0', offset: String(offset), owner_id: String(targetOwnerId),
-          playlist_id: String(playlistId), type: 'playlist', access_hash: '', is_loading_all: '1',
-        });
-        const pl = payload && payload[0];
-        if (!pl || !Array.isArray(pl.list)) throw new Error('al_audio: no playlist in response');
-        for (const row of pl.list) rows.push(row);
-        if (onPage) onPage(rows.length, pl.totalCount);
-        if (!pl.hasMore || !pl.list.length) break;
-        offset = pl.nextOffset;
-      }
-      return rows;
-    }
-
     // Row field 13 is "h0/h1/h2/h3/h4/h5/h6"; reload_audios wants h2 and h5.
     function alRowHash(row) {
       const h = String(row[13] || '').split('/');
@@ -4540,8 +4573,7 @@
     let nativeAudioEl = null;
     let lastSlotKey = null;
     let overlay = null; // { audioEl, nativeEl, forSlotKey }
-    let pendingSwapSlot = null; // slotKey while startOverlay is fetching the stream URL
-    let pauseRequestedSlot = null; // the user pressed pause while that slot was still being fetched
+    let pendingSwap = null;
     let lastIndexMissPost = 0;
     // another VK tab rebuilt the index (it lives in the shared localStorage):
     // drop the in-memory copy so the fresh one is read
@@ -5087,16 +5119,16 @@
     function switchToCommunity() {
       if (!overlay || overlay.mode !== 'original') return;
       const nat = overlay.nativeEl;
-      // native first: the pause hook mirrors a native pause onto the overlay
       if (nat) {
-        try { nat.pause(); } catch {}
         try { nat.muted = true; } catch {}
+        try { nat.pause(); } catch {}
       }
       overlay.mode = 'community';
       overlay.userPaused = false;
+      overlay.recoveredPause = false;
       applyMediaSession(true);
       startNativeSwapButton();
-      overlay.audioEl.play().catch(() => {});
+      playReplacement(overlay);
       startNativeKeepAlive(overlay);
       updatePanel();
       console.info('[vmu] preview-swap: switched to the community version');
@@ -5119,9 +5151,14 @@
     function setReplacementPlaying(playing) {
       const source = overlay;
       source.userPaused = !playing;
-      if (playing) source.audioEl.play().catch(() => {});
-      else {
+      if (playing) {
+        source.recoveredPause = false;
+        playReplacement(source);
+      } else {
+        clearTimeout(source.startTimer);
+        source.startTimer = null;
         source.audioEl.pause();
+        if (!source.started) source.nativeEl?.pause();
         syncVkPlayState(false);
       }
       updatePanel();
@@ -5201,7 +5238,6 @@
 
     try {
       const origMediaPlay = HTMLMediaElement.prototype.play;
-      const origMediaPause = HTMLMediaElement.prototype.pause;
 
       HTMLMediaElement.prototype.play = function (...args) {
         // Our own overlay element — always pass through unmodified
@@ -5224,41 +5260,27 @@
             return origMediaPlay.apply(this, args);
           }
           if (curSlot === overlay.forSlotKey) {
+            if (overlay.started && overlay.nativeEl !== this) {
+              try { this.muted = true; this.pause(); } catch {}
+            }
             overlay.nativeEl = this;
             // VK retries play on its silent element even after a user pause.
             // A retry must neither restart the replacement nor emit a new
             // playing event to the same provider.
             if (overlay.userPaused) return Promise.resolve();
-            if (overlay.audioEl.paused) overlay.audioEl.play().catch(() => {});
+            if (overlay.audioEl.paused && !overlay.startTimer) playReplacement(overlay);
             signalNativePlaying(overlay);
             return Promise.resolve();
           }
         }
 
-        // Swap pending (async URL fetch in progress) — keep native quiet
-        if (pendingSwapSlot) {
-          const ca = window.ap && window.ap._currentAudio;
-          const curSlot = Array.isArray(ca) ? (ca[1] + '_' + ca[0]) : null;
-          if (curSlot === pendingSwapSlot) return Promise.resolve();
-        }
-
-        // No overlay in effect — unmute and check if we should start one
+        // Keep VK playing until the replacement actually produces sound.
         try { this.muted = false; } catch {}
-        if (maybeSwap()) {
-          return Promise.resolve();
-        }
+        maybeSwap();
         return origMediaPlay.apply(this, args);
       };
-
-      // Forward VK UI pause to overlay so pause button actually silences it
-      HTMLMediaElement.prototype.pause = function (...args) {
-        if (overlay && overlay.nativeEl === this) {
-          try { overlay.audioEl.pause(); } catch {}
-        }
-        return origMediaPause.apply(this, args);
-      };
     } catch (err) {
-      console.warn('[vmu] preview-swap: could not hook HTMLMediaElement.play/pause', err);
+      console.warn('[vmu] preview-swap: could not hook HTMLMediaElement.play', err);
     }
 
     // VK's own player skips a track the moment its original stream fails —
@@ -5286,7 +5308,7 @@
       maybeSwap(!!forceSwap); // the 400 ms backstop may not have noticed the new track yet
       const cur = currentSlotKey();
       if (!cur) return false;
-      if (pendingSwapSlot === cur) return true;
+      if (pendingSwap?.slotKey === cur) return true;
       if (overlay && overlay.forSlotKey === cur) {
         if (overlay.mode === 'community') return true;
         // the original was asked for a moment ago and is still starting
@@ -5313,7 +5335,9 @@
           const btn = ev.target?.closest?.(SEL_PLAY + "," + SEL_POP_PLAY);
           if (!btn) return;
           if (!overlayIsSource()) {
-            if (pendingSwapSlot) pauseRequestedSlot = pendingSwapSlot;
+            if (pendingSwap && pendingSwap.slotKey === currentSlotKey()) {
+              pendingSwap.userPaused = !!window.ap?.isPlaying?.();
+            }
             return;
           }
           ev.preventDefault();
@@ -5484,7 +5508,7 @@
     // them it stays on the track (no further play() calls come back).
     function signalNativePlaying(source) {
       const el = source.nativeEl;
-      if (!el || source.signalledNative === el || source.userPaused) return;
+      if (!el || !source.started || source.signalledNative === el || source.userPaused) return;
       source.signalledNative = el;
       try {
         el.dispatchEvent(new Event('play'));
@@ -5512,7 +5536,7 @@
       ov.keepAlive = setInterval(() => {
         if (overlay !== ov) return;
         if (ov.mode === 'community') {
-          if (!ov.userPaused && !ov.audioEl.paused) {
+          if (ov.started && !ov.userPaused && !ov.audioEl.paused) {
             try { ov.nativeEl?.dispatchEvent(new Event('timeupdate')); } catch {}
             syncVkPlayState(true);
           }
@@ -5532,7 +5556,9 @@
       const oNative = overlay.nativeEl;
       // the original already failed (VK's reaction was held back) — handing
       // it back would play nothing, so move on instead
+      if (mode === 'native' && overlay.userPaused) mode = 'paused';
       if (mode === 'native' && overlay.failSwallowed) mode = 'next';
+      clearTimeout(overlay.startTimer);
       if (overlay.keepAlive) clearInterval(overlay.keepAlive);
       removeNativeSwapButton();
       overlay = null; // clear BEFORE calling play to avoid re-entrant hook swallowing it
@@ -5544,14 +5570,15 @@
       if (mode === 'next') {
         if (oNative) { try { oNative.muted = false; } catch {} }
         try { clickNativeNavButton('next'); } catch {}
-      } else if (mode === 'native') {
-        if (oNative) { try { oNative.muted = false; oNative.play(); } catch {} }
+      } else if ((mode === 'native' || mode === 'paused') && oNative) {
+        try {
+          oNative.muted = false;
+          if (mode === 'native' && oNative.paused) oNative.play().catch(() => {});
+        } catch {}
       }
     }
 
-    // Returns true the moment it kicks off a cover-up for the CURRENT slot
-    // (synchronously, before startOverlay's first await) — the .play() hook
-    // uses that to decide whether to let this exact play() call through.
+    // Track the current VK slot while the replacement stream is resolved.
     const forcedTried = new Set(); // slots already swapped after a failure, once each
     function maybeSwap(force) {
       if (!enabled || !ownerId) return false;
@@ -5561,11 +5588,10 @@
       if (typeof curId !== 'number' || typeof curOwner !== 'number') return false;
       const slotKey = curOwner + '_' + curId;
       if (overlay && overlay.forSlotKey !== slotKey) teardownOverlay(false);
-      if (pendingSwapSlot && pendingSwapSlot !== slotKey) pendingSwapSlot = null;
-      if (pauseRequestedSlot && pauseRequestedSlot !== slotKey) pauseRequestedSlot = null;
+      if (pendingSwap && pendingSwap.slotKey !== slotKey) pendingSwap = null;
       if (curOwner === ownerId) { lastSlotKey = slotKey; return false; }
       if (overlay) return overlay.forSlotKey === slotKey;
-      if (pendingSwapSlot === slotKey) return true; // async URL fetch in progress
+      if (pendingSwap?.slotKey === slotKey) return true;
       // A page reload restores the last track as the current one, PAUSED. The
       // 400 ms backstop used to swap it and start the sound by itself — a track
       // nobody asked for, that VK's own pause button could not stop. A swap
@@ -5595,55 +5621,55 @@
         return false;
       }
       if (force) { forcedTried.add(slotKey); if (forcedTried.size > 50) forcedTried.clear(); console.info('[vmu] preview-swap: the original failed — swapping'); }
-      pendingSwapSlot = slotKey;
+      const request = { slotKey, ownerId, userPaused: false };
+      pendingSwap = request;
       failSwallowedSlot = null;
-      startOverlay(match, slotKey, { artist, title });
+      startOverlay(match, request, { artist, title });
       return true;
     }
 
-    async function startOverlay(match, slotKey, original) {
-      // This can start from the 400 ms backstop BEFORE VK has called play()
-      // on the new track's element (VK makes a fresh <audio> per track), in
-      // which case nativeAudioEl is still the previous track's element. The
-      // element has to be re-read after the await: the keep-alive events must
-      // reach the element VK is actually waiting on (verified live — they went
-      // to the stale one and VK skipped the track 20 s in).
-      const firstNative = nativeAudioEl;
-      try { firstNative && firstNative.pause(); } catch {}
-      try { if (firstNative) firstNative.muted = true; } catch {}
+    function playReplacement(source, retry = false) {
+      if (overlay !== source || !overlayIsSource() || source.userPaused) return;
+      clearTimeout(source.startTimer);
+      const attempt = {};
+      source.playAttempt = attempt;
+      const isCurrentAttempt = () => overlay === source && overlayIsSource()
+        && !source.userPaused && source.playAttempt === attempt;
+      source.startTimer = setTimeout(() => {
+        if (isCurrentAttempt()) teardownOverlay('native', 'replacement did not start');
+      }, 12000);
+      source.audioEl.play().catch(err => {
+        if (!isCurrentAttempt()) return;
+        clearTimeout(source.startTimer);
+        source.startTimer = setTimeout(() => {
+          if (!isCurrentAttempt()) return;
+          if (!retry) playReplacement(source, true);
+          else teardownOverlay('native', 'replacement play failed: ' + err.name);
+        }, 300);
+      });
+    }
+
+    async function startOverlay(match, request, original) {
+      const { slotKey } = request;
       const url = await resolveStreamUrl(match);
-      const nativeEl = nativeAudioEl || firstNative;
-      if (nativeEl && nativeEl !== firstNative) {
-        try { nativeEl.pause(); } catch {}
-        try { nativeEl.muted = true; } catch {}
-      }
-      if (pendingSwapSlot === slotKey) pendingSwapSlot = null;
-      // pause was pressed while this was being fetched: VK's button no longer
-      // reaches isPlaying() reliably, so the press is honoured here
-      if (pauseRequestedSlot === slotKey) {
-        pauseRequestedSlot = null;
-        lastSlotKey = null; // judged again the next time VK plays this track
-        if (nativeEl) { try { nativeEl.muted = false; } catch {} }
+      if (pendingSwap !== request) return;
+      pendingSwap = null;
+      if (currentSlotKey() !== slotKey) return;
+      const originalFailed = failSwallowedSlot === slotKey;
+      if (!enabled || request.ownerId !== ownerId || request.userPaused
+          || (!originalFailed && !window.ap?.isPlaying?.())) {
+        lastSlotKey = null;
+        forcedTried.delete(slotKey);
         return;
       }
-      const stillCurrent = window.ap && Array.isArray(window.ap._currentAudio)
-        && (window.ap._currentAudio[1] + '_' + window.ap._currentAudio[0]) === slotKey;
-      if (!stillCurrent) return;
-      // paused while the stream URL was being fetched — nothing is started
-      try {
-        if (url && window.ap && !window.ap.isPlaying()) {
-          lastSlotKey = null; // judged again the next time VK plays this track
-          if (nativeEl) { try { nativeEl.muted = false; } catch {} }
-          return;
-        }
-      } catch {}
+      const nativeEl = nativeAudioEl;
       if (!url) {
-        if (failSwallowedSlot === slotKey) {
+        if (originalFailed) {
           // VK's failure on the original was held back for this swap, and the
           // swap has nothing to play — let VK move on the way it wanted to.
           failSwallowedSlot = null;
           try { clickNativeNavButton('next'); } catch {}
-        } else if (nativeEl) { try { nativeEl.muted = false; nativeEl.play(); } catch {} }
+        }
         return;
       }
       console.info('[vmu] preview-swap: covering', original.artist, '-', original.title, 'with', match.ownerId + '_' + match.id, '—', match.artist, '-', match.title);
@@ -5668,7 +5694,7 @@
           audioEl.__vmuSkipFx = true;
           audioEl.removeAttribute('crossorigin');
           audioEl.src = url;
-          audioEl.play().catch(() => {});
+          playReplacement(overlay);
           return;
         }
         const code = audioEl.error && audioEl.error.code;
@@ -5691,17 +5717,44 @@
       audioEl.addEventListener('loadedmetadata', updatePanel);
       audioEl.addEventListener('durationchange', updatePanel);
       // Set overlay BEFORE play so the hook recognizes our element
-      overlay = { audioEl, nativeEl, forSlotKey: slotKey, mode: 'community', match, userPaused: false };
-      audioEl.addEventListener('play', () => { if (overlay && overlay.audioEl === audioEl && overlayIsSource()) syncVkPlayState(true); });
-      audioEl.addEventListener('pause', () => { if (overlay && overlay.audioEl === audioEl && overlayIsSource() && !audioEl.ended) syncVkPlayState(false); });
+      const source = { audioEl, nativeEl, forSlotKey: slotKey, mode: 'community', match, userPaused: false,
+        failSwallowed: originalFailed, started: false };
+      overlay = source;
+      audioEl.muted = true;
+      audioEl.addEventListener('playing', () => {
+        if (overlay !== source || !overlayIsSource() || source.userPaused) return;
+        clearTimeout(source.startTimer);
+        source.startTimer = null;
+        if (!source.started) {
+          source.started = true;
+          if (source.nativeEl) {
+            try { source.nativeEl.muted = true; source.nativeEl.pause(); } catch {}
+          }
+          audioEl.muted = false;
+          startNativeSwapButton();
+          window.postMessage({ type: 'VKD_PREVIEW_SWAP_DONE', artist: match.artist, title: match.title }, '*');
+        }
+        signalNativePlaying(source);
+        syncVkPlayState(true);
+      });
+      audioEl.addEventListener('pause', () => {
+        if (overlay !== source || !overlayIsSource() || audioEl.ended) return;
+        if (source.userPaused) {
+          syncVkPlayState(false);
+        } else if (source.started && !source.startTimer) {
+          if (source.recoveredPause) teardownOverlay('native', 'replacement paused unexpectedly again');
+          else {
+            source.recoveredPause = true;
+            playReplacement(source);
+          }
+        }
+      });
       audioEl.addEventListener('timeupdate', syncMediaPosition);
       audioEl.addEventListener('durationchange', syncMediaPosition);
       applyMediaSession(true);
       startNativeKeepAlive(overlay);
-      startNativeSwapButton();
       updatePanel();
-      audioEl.play().catch(err => console.warn('[vmu] preview-swap: overlay play failed:', err));
-      window.postMessage({ type: 'VKD_PREVIEW_SWAP_DONE', artist: match.artist, title: match.title }, '*');
+      playReplacement(source);
     }
 
     // Backstop for whatever the .play() hook misses (autoplay that never

@@ -10,6 +10,16 @@
   // VK_HANDOFF_FILES/VK_CREATE_PLAYLIST calls racing each other) sailed
   // straight through it.
   window.__vkMultiUploadInjected = true;
+
+  // The key input lives in a closed shadow root, but composed input events
+  // can still reach page listeners. Stop them here without cancelling native editing.
+  for (const type of ['keydown', 'keypress', 'keyup', 'beforeinput', 'input', 'change',
+    'compositionstart', 'compositionupdate', 'compositionend', 'copy', 'cut', 'paste', 'drop']) {
+    window.addEventListener(type, event => {
+      if (event.target?.id === 'vmu-worker-key-entry') event.stopImmediatePropagation();
+    }, true);
+  }
+
   const s = document.createElement('script');
   s.src = chrome.runtime.getURL('injected.js');
   (document.documentElement || document.head).appendChild(s);
