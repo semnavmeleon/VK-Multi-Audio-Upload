@@ -204,20 +204,41 @@ html.vmu-theme-light {
 .vmu-toggle input:checked ~ .vmu-toggle-track { background: rgba(38,136,235,0.35); }
 .vmu-toggle input:checked ~ .vmu-toggle-track::before { transform: translateX(16px); background: #2688eb; }
 
-/* Playlist "sort as files" row + dropzone, injected into VK's own
-   edit-playlist popup — box-sizing/line-height reset so the old popup's own
-   global styles can't skew the toggle off-center, uses the vmu theme vars so
-   it reads fine regardless of that popup's own (usually dark) local styling. */
-.vmu-pl-sort-wrap { margin: 2px 0 4px; padding: 0 16px; }
-.vmu-pl-sort-wrap, .vmu-pl-sort-wrap * { box-sizing: border-box; }
+/* Shared card for the extension's playlist-dialog features (track order,
+   cover-with-text, add-from-Genius), injected into VK's own edit-playlist
+   popup — one bordered panel with a small header instead of three
+   independent rows that each carried their own margin + bottom border and
+   read as unrelated bolted-on controls. box-sizing/line-height reset so the
+   old popup's own global styles can't skew the toggle off-center, uses the
+   vmu theme vars so it reads fine regardless of that popup's own (usually
+   dark) local styling. */
+.vmu-pl-extra-panel {
+  margin: 10px 16px 12px;
+  padding: 2px 12px;
+  border: 1px solid rgba(var(--vmu-ov),0.1);
+  border-radius: 10px;
+  background: rgba(var(--vmu-ov),0.025);
+}
+.vmu-pl-extra-panel, .vmu-pl-extra-panel * { box-sizing: border-box; }
+.vmu-pl-extra-head {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .3px;
+  text-transform: uppercase;
+  color: var(--vmu-text-hint-2);
+  padding: 8px 0 2px;
+}
+.vmu-pl-extra-item { padding: 6px 0; border-bottom: 1px solid rgba(var(--vmu-ov),0.08); }
+.vmu-pl-extra-item:last-child { border-bottom: none; padding-bottom: 8px; }
+/* .vmu-pick-btn is ghost-style everywhere now (see its own rule) — this
+   card only needs the smaller compact sizing, same as .vmu-pl-sort-dz's. */
+.vmu-pl-extra-item .vmu-pick-btn { padding: 5px 12px; font-size: 12px; font-weight: 600; }
 .vmu-pl-sort-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   min-height: 22px;
-  padding: 8px 0;
-  border-bottom: 1px solid rgba(var(--vmu-ov),0.1);
 }
 .vmu-pl-sort-label {
   display: inline-flex;
@@ -260,7 +281,7 @@ html.vmu-theme-light {
   transition: background .12s, color .12s;
 }
 .vmu-pl-sort-switch button:hover { color: var(--vmu-text-2); }
-.vmu-pl-sort-switch button.active { background: rgba(38,136,235,0.85); color: #fff; }
+.vmu-pl-sort-switch button.active { background: rgba(38,136,235,0.16); color: #2688eb; }
 .vmu-pl-sort-dz {
   display: flex;
   align-items: center;
@@ -395,23 +416,29 @@ html.vmu-theme-light {
 .vmu-dz-copy { flex: 1 1 180px; min-width: 0; }
 .vmu-dz-label { font-size: 14px; font-weight: 600; color: var(--vmu-text); margin-bottom: 4px; }
 .vmu-dz-hint { font-size: 12px; line-height: 1.45; color: var(--vmu-text-muted); }
+/* Ghost style: transparent, blue outline + text, filling in to solid blue
+   only on hover. A solid filled pill reads fine standing alone, but this
+   button repeats everywhere (dropzones, bulk panels, Genius search, cover
+   editor…) — several solid pills in the same view compete with each other
+   instead of reading as one coherent action language. Outline by default
+   keeps every one of them equally clickable but quiet until touched. */
 .vmu-pick-btn {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  background: #2688eb;
-  color: #fff;
-  border: none;
+  background: transparent;
+  color: #2688eb;
+  border: 1px solid rgba(38,136,235,0.4);
   border-radius: 8px;
   padding: 8px 16px;
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
-  transition: background .12s;
+  transition: background .12s, border-color .12s, color .12s;
   font-family: inherit;
 }
-.vmu-pick-btn:hover { background: #1a7ad4; }
-.vmu-pick-btn:active { background: #1567b5; }
+.vmu-pick-btn:hover { background: rgba(38,136,235,0.14); border-color: rgba(38,136,235,0.75); color: #fff; }
+.vmu-pick-btn:active { background: rgba(38,136,235,0.24); }
 .vmu-pick-btn:disabled { opacity: .6; cursor: default; }
 #vmu-input { display: none; }
 
@@ -1383,10 +1410,10 @@ html.vmu-pinmode.vmu-merged section[data-testid="AudioPage_PlayerBlock"] {
 }
 .vmu-mode-switch button:hover { color: var(--vmu-text-2); }
 .vmu-mode-switch button.active {
-  background: rgba(38,136,235,0.85);
-  color: #fff;
+  background: rgba(38,136,235,0.16);
+  color: #2688eb;
 }
-.vmu-mode-switch button.active:hover { background: rgba(38,136,235,1); color: #fff; }
+.vmu-mode-switch button.active:hover { background: rgba(38,136,235,0.26); color: #2688eb; }
 
 /* ── Check-mode result panel ─────────────────────────────────────────────── */
 /* Chrome (bg/border/radius/shadow) matches #vmu-issue-panel — the same
@@ -2096,18 +2123,18 @@ html.vmu-pinmode.vmu-merged section[data-testid="AudioPage_PlayerBlock"] {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  background: #2688eb;
-  color: #fff;
-  border: none;
+  background: transparent;
+  color: #2688eb;
+  border: 1px solid rgba(38,136,235,0.4);
   border-radius: 8px;
   padding: 8px 16px;
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
   font-family: inherit;
-  transition: background .12s, opacity .12s;
+  transition: background .12s, border-color .12s, color .12s, opacity .12s;
 }
-.vmu-rename-preview-btn:hover:not(:disabled) { background: #1a7ad4; }
+.vmu-rename-preview-btn:hover:not(:disabled) { background: rgba(38,136,235,0.14); border-color: rgba(38,136,235,0.75); color: #fff; }
 .vmu-rename-preview-btn:disabled { opacity: 0.4; cursor: default; }
 .vmu-rename-cleanup-btn {
   display: inline-flex;
@@ -2429,6 +2456,8 @@ html.vmu-pinmode.vmu-merged section[data-testid="AudioPage_PlayerBlock"] {
   min-width: 28px;
 }
 .vmu-check-pos { margin-left: auto; text-align: right; color: #4bb34b; }
+.vmu-check-date, .vmu-check-copies { flex-shrink: 0; font-size: 11px; color: var(--vmu-text-muted); }
+.vmu-check-copies { padding: 2px 6px; border-radius: 6px; background: rgba(var(--vmu-ov),0.08); }
 .vmu-check-tick { color: #4bb34b; font-size: 12px; flex-shrink: 0; margin-left: 6px; }
 .vmu-check-all-item .vmu-check-dot { display: none; }
 .vmu-check-all-item .vmu-check-item-text { color: var(--vmu-text-3); }
@@ -2572,8 +2601,8 @@ html.vmu-pinmode.vmu-merged section[data-testid="AudioPage_PlayerBlock"] {
 }
 .vmu-audiofx-tabs button:hover { color: var(--vmu-text-2); }
 .vmu-audiofx-tabs button.active {
-  background: rgba(38,136,235,0.85);
-  color: #fff;
+  background: rgba(38,136,235,0.16);
+  color: #2688eb;
 }
 .vmu-audiofx-body {
   flex: 1 1 auto;
@@ -2808,7 +2837,7 @@ html.vmu-pinmode.vmu-merged section[data-testid="AudioPage_PlayerBlock"] {
   transition: background .12s, color .12s;
 }
 .vmu-fx-ab-switch button:hover { color: var(--vmu-text-2); }
-.vmu-fx-ab-switch button.active { background: rgba(38,136,235,0.85); color: #fff; }
+.vmu-fx-ab-switch button.active { background: rgba(38,136,235,0.16); color: #2688eb; }
 
 /* Its own floating window (content.js attachAudioFxHandlers' openPresetBrowser),
    not an inline section of the equalizer panel any more — opening it used to push
@@ -2862,7 +2891,7 @@ html.vmu-pinmode.vmu-merged section[data-testid="AudioPage_PlayerBlock"] {
   transition: background .12s, color .12s;
 }
 .vmu-fx-preset-cat:hover { color: var(--vmu-text-2); }
-.vmu-fx-preset-cat.active { background: rgba(38,136,235,0.85); color: #fff; }
+.vmu-fx-preset-cat.active { background: rgba(38,136,235,0.16); color: #2688eb; }
 .vmu-fx-preset-list {
   max-height: 180px;
   overflow-y: auto;
@@ -2959,13 +2988,14 @@ html.vmu-pinmode.vmu-merged section[data-testid="AudioPage_PlayerBlock"] {
   font-family: inherit;
   font-size: 12px;
   font-weight: 500;
-  border: none;
+  border: 1px solid transparent;
   border-radius: 6px;
   padding: 5px 12px;
   cursor: pointer;
+  transition: background .12s, border-color .12s, color .12s;
 }
-.vmu-fx-preset-btn-primary { background: rgba(38,136,235,0.85); color: #fff; }
-.vmu-fx-preset-btn-primary:hover { background: rgba(38,136,235,1); }
+.vmu-fx-preset-btn-primary { background: transparent; color: #2688eb; border-color: rgba(38,136,235,0.4); }
+.vmu-fx-preset-btn-primary:hover { background: rgba(38,136,235,0.14); border-color: rgba(38,136,235,0.75); color: #fff; }
 .vmu-fx-preset-btn-secondary { background: rgba(var(--vmu-ov),0.06); color: var(--vmu-text-muted); }
 .vmu-fx-preset-btn-secondary:hover { background: rgba(var(--vmu-ov),0.1); color: var(--vmu-text-2); }
 
@@ -3075,10 +3105,10 @@ html.vmu-pinmode.vmu-merged section[data-testid="AudioPage_PlayerBlock"] {
 }
 .vmu-fx-dd-item:hover { background: rgba(var(--vmu-ov),0.06); color: var(--vmu-text-2); }
 .vmu-fx-dd-item.active {
-  background: rgba(38,136,235,0.85);
-  color: #fff;
+  background: rgba(38,136,235,0.16);
+  color: #2688eb;
 }
-.vmu-fx-dd-item.active:hover { background: rgba(38,136,235,1); }
+.vmu-fx-dd-item.active:hover { background: rgba(38,136,235,0.26); }
 
 /* ── Light theme: stronger fills for "chrome" controls ────────────────────
    The rgba(var(--vmu-ov), X) overlay trick reuses the same low alpha tuned
@@ -3255,7 +3285,7 @@ html.vmu-theme-light .vmu-check-copy:hover {
   flex-shrink: 0;
 }
 .vmu-dup-toast-btn {
-  border: none;
+  border: 1px solid transparent;
   border-radius: 8px;
   padding: 7px 14px;
   font-size: 12.5px;
@@ -3264,11 +3294,11 @@ html.vmu-theme-light .vmu-check-copy:hover {
   white-space: nowrap;
   background: rgba(var(--vmu-ov),0.08);
   color: var(--vmu-text-2);
-  transition: background .12s;
+  transition: background .12s, border-color .12s, color .12s;
 }
 .vmu-dup-toast-btn:hover { background: rgba(var(--vmu-ov),0.14); }
-.vmu-dup-toast-btn-primary { background: #2688eb; color: #fff; }
-.vmu-dup-toast-btn-primary:hover { background: #1f78d1; }
+.vmu-dup-toast-btn-primary { background: transparent; color: #2688eb; border-color: rgba(38,136,235,0.4); }
+.vmu-dup-toast-btn-primary:hover { background: rgba(38,136,235,0.14); border-color: rgba(38,136,235,0.75); color: #fff; }
 
 /* ── Generic notices (showToast/showProgressToast) ───────────────────────────
    Same bottom-center slide-up card language as .vmu-dup-toast above (shared
@@ -3705,9 +3735,9 @@ html.vmu-theme-light .vmu-notice { border: 1px solid rgba(0,0,0,0.1); }
 }
 .vmu-sel-item:hover,
 .vmu-sel-item.vmu-sel-hi { background: rgba(var(--vmu-ov),0.07); color: var(--vmu-text); }
-.vmu-sel-item.active { background: rgba(38,136,235,0.85); color: #fff; }
+.vmu-sel-item.active { background: rgba(38,136,235,0.16); color: #2688eb; }
 .vmu-sel-item.active:hover,
-.vmu-sel-item.active.vmu-sel-hi { background: rgba(38,136,235,1); }
+.vmu-sel-item.active.vmu-sel-hi { background: rgba(38,136,235,0.26); }
 .vmu-sel-empty { padding: 8px 10px; font-size: 12px; color: var(--vmu-text-dim); }
 html.vmu-theme-light .vmu-sel-btn { background: #f0f1f3; border-color: rgba(0,0,0,0.1); }
 html.vmu-theme-light .vmu-sel-btn:hover:not(:disabled) { background: #e7e9ec; }
@@ -3872,9 +3902,9 @@ html.vmu-theme-light .vmu-sel-search { background: #f0f1f3; border-color: rgba(0
 }
 .vmu-plo-bury-chip:hover { background: rgba(var(--vmu-ov),0.14); }
 .vmu-plo-bury-chip-n { color: var(--vmu-text-hint-2); font-size: 10px; }
-.vmu-plo-bury-chip-on { background: #2688eb; border-color: #2688eb; color: #fff; }
-.vmu-plo-bury-chip-on:hover { background: #1a7ad4; }
-.vmu-plo-bury-chip-on .vmu-plo-bury-chip-n { color: rgba(255,255,255,0.75); }
+.vmu-plo-bury-chip-on { background: rgba(38,136,235,0.16); border-color: rgba(38,136,235,0.5); color: #2688eb; }
+.vmu-plo-bury-chip-on:hover { background: rgba(38,136,235,0.26); }
+.vmu-plo-bury-chip-on .vmu-plo-bury-chip-n { color: rgba(38,136,235,0.7); }
 
 /* ══ Settings window — rail + panes ══════════════════════════════════════════
    Left rail of sections, right side = heading + search + one pane at a time

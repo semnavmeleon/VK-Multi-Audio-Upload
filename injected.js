@@ -644,17 +644,30 @@
   let __savePlaylistCapture = null;
   // Capture audio.editPlaylist params for reorder
   let __editPlaylistCapture = null;
-  // createPlaylistViaUI drives VK's own create/edit dialogs through
-  // __savePlaylistCapture/__editPlaylistCapture above — module-level state,
-  // not per-call. Two overlapping VK_CREATE_PLAYLIST messages used to run
-  // createPlaylistViaUI concurrently and clobber each other's capture
-  // callback (whichever call's onCapture was registered second would "win"
-  // VK's save-playlist response meant for the first), which is exactly what
-  // produced two near-identical playlists from what was really one upload.
-  // Chaining every call onto this promise serializes them — a second
-  // request that arrives while one is still in flight now waits its turn
-  // instead of racing it.
-  let __playlistCreationQueue = Promise.resolve();
+  // createPlaylistViaUI, addTracksToExistingPlaylistViaUI and
+  // confirmAddTracksFromCommunity all drive VK's own singleton edit-playlist
+  // dialog, and the first two also go through __savePlaylistCapture/
+  // __editPlaylistCapture above — module-level state, not per-call. Two
+  // overlapping VK_CREATE_PLAYLIST messages used to run createPlaylistViaUI
+  // concurrently and clobber each other's capture callback (whichever call's
+  // onCapture was registered second would "win" VK's save-playlist response
+  // meant for the first), which is exactly what produced two near-identical
+  // playlists from what was really one upload.
+  //
+  // That was fixed by queuing VK_CREATE_PLAYLIST against itself, but
+  // createPlaylistViaUI is two phases — create (dialog opens, saves, closes)
+  // then, after up to ~20s of polling the DOM for the new playlist with NO
+  // dialog open, open a second "add tracks" dialog for it. A
+  // VK_ADD_TRACKS_TO_PLAYLIST or VK_CONFIRM_ADD_TRACKS_FROM_COMMUNITY call
+  // for a completely different playlist was never part of that queue, so it
+  // could open its own dialog in exactly that gap — and when phase two then
+  // tried to open ITS dialog, it found the other one busy and threw, leaving
+  // the just-created playlist stranded empty with no tracks. Chaining every
+  // one of these onto the same promise means a second request that arrives
+  // while one is still in flight waits its turn instead of racing it for the
+  // dialog (VK_FIND_TRACKS_IN_COMMUNITY is included too since it drives the
+  // same add-tracks picker, even though it never saves).
+  let __playlistDialogQueue = Promise.resolve();
 
   // ─── Pending upload → done_add bridge ────────────────────────────────────────
   // VK's upload chain is: <upload-host>/...upload (file transfer) → al_audio.php?act=done_add
@@ -709,6 +722,11 @@
     window.postMessage({ type: 'VK_UPLOAD_DONE', ...pending, ...outcome }, '*');
   }
 
+  function uploadErrorDetails() {
+    const accountId = String(window.vk?.id || '');
+    return { errorAt: Date.now(), accountId: /^\d+$/.test(accountId) ? accountId : null };
+  }
+
   function observeAudioSave(body, responseText, status) {
     let response;
     try { response = JSON.parse(responseText); } catch {}
@@ -716,9 +734,11 @@
     const hash = audioSaveHash(body) || error?.request_params?.find?.(entry => entry.key === 'hash')?.value;
     const errorCode = error?.error_code;
     if (error || status >= 400) {
-      reportAudioSave(hash, { error: true, errorCode, errorMsg: error?.error_msg || `ВК вернул HTTP ${status}` });
+      reportAudioSave(hash, { error: true, errorCode, errorMsg: error?.error_msg || `ВК вернул HTTP ${status}`, ...uploadErrorDetails() });
     } else if (response?.response != null) {
-      reportAudioSave(hash, { confirmed: true });
+      const saved = response.response;
+      const audioId = saved.owner_id && saved.id ? `${saved.owner_id}_${saved.id}` : null;
+      reportAudioSave(hash, { confirmed: true, savedAudio: audioId ? { id: audioId, addedAt: saved.date } : null });
     }
   }
 
@@ -752,7 +772,7 @@
         msg = raw.replace(/<br\s*\/?>/gi, ' ').replace(/\\"/g, '"').trim() || msg;
       }
       console.log('[VMU UPLOAD] done_add error code=', code, 'msg=', msg);
-      window.postMessage({ type: 'VK_UPLOAD_DONE', error: true, errorMsg: msg, errorCode: code, fileName: pending.fileName, trackId: pending.trackId }, '*');
+      window.postMessage({ type: 'VK_UPLOAD_DONE', error: true, errorMsg: msg, errorCode: code, fileName: pending.fileName, trackId: pending.trackId, ...uploadErrorDetails() }, '*');
     }
     return true;
   }
@@ -770,7 +790,7 @@
         const code = r.error_code ?? r.error?.error_code;
         const msg = r.error_msg || r.error?.error_msg || (typeof r.error === 'string' ? r.error : '') || `Ошибка ВК${code == null ? '' : ' (' + code + ')'}`;
         trace('[VMU UPLOAD] upload-server error: ' + msg);
-        window.postMessage({ type: 'VK_UPLOAD_DONE', error: true, errorMsg: msg, errorCode: code, fileName, trackId }, '*');
+        window.postMessage({ type: 'VK_UPLOAD_DONE', error: true, errorMsg: msg, errorCode: code, fileName, trackId, ...uploadErrorDetails() }, '*');
         return;
       }
       if (r && typeof r.redirect === 'string' && r.redirect.includes('done_add')) {
@@ -977,7 +997,7 @@
         if (fileName) window.__vmuCurrentUploads.delete(fileName);
         if (window.__vmuCurrentUpload === xhr) window.__vmuCurrentUpload = null;
         if (xhr.status >= 400) {
-          window.postMessage({ type: 'VK_UPLOAD_DONE', error: true, errorMsg: `ВК вернул HTTP ${xhr.status}`, fileName, trackId }, '*');
+          window.postMessage({ type: 'VK_UPLOAD_DONE', error: true, errorCode: xhr.status, errorMsg: `ВК вернул HTTP ${xhr.status}`, fileName, trackId, ...uploadErrorDetails() }, '*');
         } else deferUploadDone(xhr.responseText, fileName, trackId);
       });
       this.addEventListener('error', () => {
@@ -1089,7 +1109,7 @@
         if (track?.phase === 'cancelled') throw new DOMException('Upload cancelled', 'AbortError');
         finishUploadTransfer(track);
         result.clone().text().then(body => {
-          if (!result.ok) window.postMessage({ type: 'VK_UPLOAD_DONE', error: true, errorMsg: `ВК вернул HTTP ${result.status}`, ...info }, '*');
+          if (!result.ok) window.postMessage({ type: 'VK_UPLOAD_DONE', error: true, errorCode: result.status, errorMsg: `ВК вернул HTTP ${result.status}`, ...info, ...uploadErrorDetails() }, '*');
           else deferUploadDone(body, info.fileName, info.trackId);
         }).catch(() => window.postMessage({ type: 'VK_UPLOAD_DONE', ...info }, '*'));
         return result;
@@ -1322,7 +1342,7 @@
         const files = items.map(it => {
           const file = new File([it.buffer], it.name, { type: it.mimeType || 'audio/mpeg' });
           if (it.trackId) {
-            const track = { id: it.trackId, phase: 'waiting', abort: null };
+            const track = { id: it.trackId, batchId, phase: 'waiting', abort: null };
             uploadTracksByFile.set(file, track);
             uploadTracksById.set(track.id, track);
             const key = `${file.name}\0${file.size}`;
@@ -1355,6 +1375,22 @@
             window.postMessage({ type: 'VK_HANDOFF_DISPATCHED', ok: false, batchId, trackIds }, '*');
           }
         })();
+        break;
+      }
+
+      case 'VMU_STOP_UPLOAD_BATCH': {
+        const { batchId } = e.data;
+        if (!batchId) break;
+        const stopped = [...uploadTracksById.values()].filter(track =>
+          track.batchId === batchId && track.phase !== 'transferred');
+        // Mark every queued file first: aborting an active request can make
+        // VK immediately dispatch the next one.
+        for (const track of stopped) track.phase = 'cancelled';
+        for (const track of stopped) {
+          try { track.abort?.(); } catch {}
+          track.abort = null;
+        }
+        window.postMessage({ type: 'VK_UPLOAD_BATCH_STOPPED', batchId, trackIds: stopped.map(track => track.id) }, '*');
         break;
       }
 
@@ -1519,10 +1555,11 @@
         const coverFile = coverBuf
           ? new File([coverBuf], 'cover.jpg', { type: 'image/jpeg' })
           : null;
-        // Queued (see __playlistCreationQueue above), not fired directly —
-        // a second VK_CREATE_PLAYLIST arriving before this one finishes
-        // waits its turn instead of running createPlaylistViaUI concurrently.
-        __playlistCreationQueue = __playlistCreationQueue
+        // Queued (see __playlistDialogQueue above), not fired directly —
+        // a second VK_CREATE_PLAYLIST, or any other dialog-driving message
+        // below, arriving before this one finishes waits its turn instead of
+        // racing it for the dialog.
+        __playlistDialogQueue = __playlistDialogQueue
           .then(() => createPlaylistViaUI(title, description, trackNames || [], coverFile, audioIds || null, ownerId))
           .then(r => window.postMessage({ type: 'VK_PLAYLIST_CREATED', ok: true, reqId, ...r }, '*'))
           .catch(err => { window.postMessage({ type: 'VK_PLAYLIST_CREATED', ok: false, reqId, error: err.message }, '*'); });
@@ -1538,8 +1575,14 @@
       // see addTracksToExistingPlaylistViaUI below for why this drives the
       // real dialog instead of calling an API directly.
       case 'VK_ADD_TRACKS_TO_PLAYLIST': {
-        const { ownerId, playlistId, trackNames, audioIds, reqId } = e.data;
-        addTracksToExistingPlaylistViaUI(ownerId, playlistId, trackNames || [], audioIds || null)
+        const { ownerId, playlistId, trackNames, audioIds, reqId, recentOnly } = e.data;
+        const maxPages = recentOnly === true ? Math.min(15, Math.ceil((trackNames?.length || 0) / 20) + 3) : Infinity;
+        // Queued (see __playlistDialogQueue above) — this used to fire
+        // directly, so it could open its own dialog in the gap between
+        // createPlaylistViaUI's two phases and leave a concurrent
+        // VK_CREATE_PLAYLIST's new playlist stranded with no tracks.
+        __playlistDialogQueue = __playlistDialogQueue
+          .then(() => addTracksToExistingPlaylistViaUI(ownerId, playlistId, trackNames || [], audioIds || null, maxPages))
           .then(selectedCount => window.postMessage({ type: 'VK_ADD_TRACKS_TO_PLAYLIST_DONE', ok: true, reqId, selectedCount }, '*'))
           .catch(err => window.postMessage({ type: 'VK_ADD_TRACKS_TO_PLAYLIST_DONE', ok: false, reqId, error: err.message }, '*'));
         break;
@@ -1551,10 +1594,16 @@
       // show the user a review panel before any track gets ticked).
       case 'VK_FIND_TRACKS_IN_COMMUNITY': {
         const { ownerId, playlistId, trackNames, reqId } = e.data;
-        (async () => {
-          const dialog = await openAddTracksPicker(playlistId, ownerId, { reuseEditor: true });
-          return findTracksInCommunityListDryRun(dialog, trackNames || []);
-        })()
+        // Queued too (see __playlistDialogQueue above) — reuseEditor means it
+        // normally reuses the caller's own already-open dialog, but when none
+        // is open it falls through to opening one itself, which is exactly
+        // the window a concurrent create/add-tracks call could also be
+        // racing for.
+        __playlistDialogQueue = __playlistDialogQueue
+          .then(async () => {
+            const dialog = await openAddTracksPicker(playlistId, ownerId, { reuseEditor: true });
+            return findTracksInCommunityListDryRun(dialog, trackNames || []);
+          })
           .then(({ matches, unmatched }) => window.postMessage({ type: 'VK_FIND_TRACKS_IN_COMMUNITY_DONE', ok: true, reqId, matches, unmatched }, '*'))
           .catch(err => window.postMessage({ type: 'VK_FIND_TRACKS_IN_COMMUNITY_DONE', ok: false, reqId, error: err.message }, '*'));
         break;
@@ -1565,7 +1614,10 @@
       // those and save.
       case 'VK_CONFIRM_ADD_TRACKS_FROM_COMMUNITY': {
         const { playlistId, audioIds, reqId } = e.data;
-        confirmAddTracksFromCommunity(playlistId, audioIds || [])
+        // Queued (see __playlistDialogQueue above) — saves via the same
+        // singleton dialog as createPlaylistViaUI/addTracksToExistingPlaylistViaUI.
+        __playlistDialogQueue = __playlistDialogQueue
+          .then(() => confirmAddTracksFromCommunity(playlistId, audioIds || []))
           .then(selectedCount => window.postMessage({ type: 'VK_CONFIRM_ADD_TRACKS_FROM_COMMUNITY_DONE', ok: true, reqId, selectedCount }, '*'))
           .catch(err => window.postMessage({ type: 'VK_CONFIRM_ADD_TRACKS_FROM_COMMUNITY_DONE', ok: false, reqId, error: err.message }, '*'));
         break;
@@ -2240,6 +2292,7 @@
           isBlocked: !!(entity.data?.isBlocked) || entity.data?.url === null,
           accessKey: identity?.accessKey || null,
           duration: entity.duration || 0,
+          addedAt: entity.apiAudio?.date || entity.data?.apiAudio?.date || null,
         });
         marked++;
       } catch {}
@@ -2940,6 +2993,23 @@
     return null;
   }
 
+  // Waits until the just-set cover has actually finished uploading before
+  // calling `done` — checking for the thumbnail (img/background) ALONE is
+  // not enough: VK swaps in a local blob: preview with a progress indicator
+  // inside .ape_cover ~100ms after the file is set, long before the real
+  // upload is done (same race saveEditPlaylistDialog's coverBusy check in
+  // content.js guards against for the edit-existing-playlist path). Without
+  // this, Save could fire while the upload was still in flight and the
+  // playlist would be created with no cover at all.
+  function waitForCoverUploadReady(scopeEl, done) {
+    let n = 0;
+    const t = setInterval(() => {
+      const busy = scopeEl.querySelector('.ape_cover [class*="progress"], .ape_cover [class*="loading"], .ape_cover [class*="pinner"]');
+      const coverImg = scopeEl.querySelector('.ape_cover img, .ape_cover [style*="background"]');
+      if ((coverImg && !busy) || ++n >= 20) { clearInterval(t); done(); }
+    }, 500);
+  }
+
   // PHASE 1: Create empty playlist (title + description + cover, no tracks)
   // PHASE 2: Open edit dialog on new playlist — ._ape_audio_item items are directly visible there
   // audioIds (optional, "ownerId_audioId" strings in the desired order): when
@@ -2984,15 +3054,17 @@
               if (cropBtn) {
                 cropBtn.click();
                 clearInterval(t);
-                // Wait for crop to apply and cover thumbnail to update
-                let waitN = 0;
-                const waitT = setInterval(() => {
-                  const coverImg = draftBox.querySelector('.ape_cover img, .ape_cover [style*="background"]');
-                  if (coverImg || ++waitN >= 10) { clearInterval(waitT); res(); }
-                }, 500);
+                waitForCoverUploadReady(draftBox, res);
                 return;
               }
-              if (++n >= 30) { clearInterval(t); res(); }
+              // No real crop popup for our own pre-cropped (1000x1000)
+              // covers — this is the normal path, not a timeout — but that
+              // used to mean resolving here with NO check at all that the
+              // cover had actually finished uploading, so a slow upload
+              // raced the playlist save and the playlist could be created
+              // without its cover. Run the same readiness wait the
+              // crop-confirmed branch does above.
+              if (++n >= 30) { clearInterval(t); waitForCoverUploadReady(draftBox, res); }
             }, 400);
           };
           const setFile = input => {
@@ -3303,11 +3375,11 @@
     throw new Error('audio_item_list_not_found');
   }
 
-  async function addTracksToExistingPlaylistViaUI(ownerId, playlistId, trackNames, audioIds) {
+  async function addTracksToExistingPlaylistViaUI(ownerId, playlistId, trackNames, audioIds, maxPages) {
     const dialog = await openAddTracksPicker(playlistId, ownerId);
     const selectedCount = audioIds?.length
       ? await selectTracksByAudioIds(dialog, audioIds)
-      : await selectTracksFromCommunityList(dialog, trackNames);
+      : await selectTracksFromCommunityList(dialog, trackNames, maxPages);
     await pause(300);
 
     if (!selectedCount) {
@@ -3536,18 +3608,19 @@
   // as it keeps turning up new rows (i.e. until the community's whole
   // catalog is loaded), not some fixed page cap, so a track sitting further
   // back still gets found rather than reported missing early.
-  async function selectTracksFromCommunityList(dialog, trackNames) {
+  async function selectTracksFromCommunityList(dialog, trackNames, maxPages = Infinity) {
     const remaining = new Set(trackNames);
     const matched = new Set();
     let scannedFrom = 0;
-    for (;;) {
+    for (let page = 1; page <= maxPages; page++) {
       const items = ownAudioItems(dialog);
       for (let i = scannedFrom; i < items.length && remaining.size; i++) {
         const item = items[i];
         if (item.classList.contains('ape_selected')) continue;
         const itemText = getItemText(item);
+        const audioId = getItemAudioId(item);
         for (const trackName of remaining) {
-          if (trackMatchesItem(trackName, itemText)) {
+          if (trackName.audioId ? trackName.audioId === audioId : trackMatchesItem(trackName, itemText)) {
             const chk = item.querySelector('.ape_check') || item;
             chk.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
             matched.add(trackName);
@@ -3559,7 +3632,7 @@
       }
       scannedFrom = items.length;
       if (!remaining.size) break;
-      if (!await loadMoreOwnItems(dialog)) break;
+      if (page === maxPages || !await loadMoreOwnItems(dialog)) break;
     }
     for (const trackName of remaining) {
       console.warn('[vmu] Track not found in community list:', trackName.artist, '-', trackName.title);
@@ -4574,6 +4647,8 @@
     let lastSlotKey = null;
     let overlay = null; // { audioEl, nativeEl, forSlotKey }
     let pendingSwap = null;
+    let preloadedNext = null;
+    const NEXT_PRELOAD_MAX_AGE = 3 * 60 * 1000;
     let lastIndexMissPost = 0;
     // another VK tab rebuilt the index (it lives in the shared localStorage):
     // drop the in-memory copy so the fresh one is read
@@ -5268,6 +5343,10 @@
             // A retry must neither restart the replacement nor emit a new
             // playing event to the same provider.
             if (overlay.userPaused) return Promise.resolve();
+            if (!overlay.started) {
+              try { this.muted = false; } catch {}
+              return origMediaPlay.apply(this, args);
+            }
             if (overlay.audioEl.paused && !overlay.startTimer) playReplacement(overlay);
             signalNativePlaying(overlay);
             return Promise.resolve();
@@ -5649,21 +5728,76 @@
       });
     }
 
+    function releaseReplacement(replacement) {
+      if (!replacement) return;
+      replacement.audioEl.removeAttribute('src');
+      replacement.audioEl.load();
+    }
+
+    async function prepareReplacement(match) {
+      const url = await resolveStreamUrl(match);
+      if (!url) return null;
+      const audioEl = new Audio();
+      audioEl.preload = 'auto';
+      audioEl.crossOrigin = 'anonymous';
+      audioEl.muted = true;
+      audioEl.src = url;
+      return { audioEl, url };
+    }
+
+    function discardPreloadedNext() {
+      if (!preloadedNext) return;
+      void preloadedNext.replacement.then(releaseReplacement);
+      preloadedNext = null;
+    }
+
+    function preloadNextReplacement() {
+      if (!enabled || !ownerId) { discardPreloadedNext(); return; }
+      if (pendingSwap || (overlay && !overlay.started)) return;
+      const ap = window.ap;
+      if (!ap?.isPlaying?.()) return;
+      const queue = ap._playlistQueue?.list;
+      const playing = ap._currentAudio;
+      if (!Array.isArray(queue) || !Array.isArray(playing)) return;
+      const index = queue.findIndex(track => Array.isArray(track)
+        && track[0] === playing[0] && track[1] === playing[1]);
+      const next = index >= 0 ? queue[index + 1] : null;
+      const match = Array.isArray(next) && next[1] !== ownerId
+        && typeof next[3] === 'string' && typeof next[4] === 'string'
+        ? findMatch(next[4], next[3]) : null;
+      if (!match) { discardPreloadedNext(); return; }
+      const slotKey = next[1] + '_' + next[0];
+      if (preloadedNext?.slotKey === slotKey && preloadedNext.match === match
+          && Date.now() - preloadedNext.at < NEXT_PRELOAD_MAX_AGE) return;
+      discardPreloadedNext();
+      preloadedNext = { slotKey, match, at: Date.now(), replacement: prepareReplacement(match) };
+    }
+
     async function startOverlay(match, request, original) {
       const { slotKey } = request;
-      const url = await resolveStreamUrl(match);
-      if (pendingSwap !== request) return;
+      let prepared = null;
+      if (preloadedNext?.slotKey === slotKey && preloadedNext.match === match) {
+        const next = preloadedNext;
+        preloadedNext = null;
+        if (Date.now() - next.at < NEXT_PRELOAD_MAX_AGE) prepared = await next.replacement;
+        else void next.replacement.then(releaseReplacement);
+      }
+      if (!prepared && pendingSwap === request && currentSlotKey() === slotKey) {
+        prepared = await prepareReplacement(match);
+      }
+      if (pendingSwap !== request) { releaseReplacement(prepared); return; }
       pendingSwap = null;
-      if (currentSlotKey() !== slotKey) return;
+      if (currentSlotKey() !== slotKey) { releaseReplacement(prepared); return; }
       const originalFailed = failSwallowedSlot === slotKey;
       if (!enabled || request.ownerId !== ownerId || request.userPaused
           || (!originalFailed && !window.ap?.isPlaying?.())) {
+        releaseReplacement(prepared);
         lastSlotKey = null;
         forcedTried.delete(slotKey);
         return;
       }
       const nativeEl = nativeAudioEl;
-      if (!url) {
+      if (!prepared) {
         if (originalFailed) {
           // VK's failure on the original was held back for this swap, and the
           // swap has nothing to play — let VK move on the way it wanted to.
@@ -5677,16 +5811,19 @@
       // without CORS approval a MediaElementSource would output silence a
       // moment after playback starts. If the CDN refuses CORS the element is
       // reloaded plain and kept out of the FX graph instead.
-      const audioEl = new Audio();
-      audioEl.crossOrigin = 'anonymous';
-      audioEl.src = url;
+      const { audioEl, url } = prepared;
       if (nativeEl) {
         try {
           const v = window.ap && typeof window.ap.getVolume === 'function' ? window.ap.getVolume() : NaN;
           audioEl.volume = isFinite(v) ? Math.min(1, Math.max(0, v)) : nativeEl.volume;
         } catch {}
       }
-      let plainRetry = false;
+      let plainRetry = !!audioEl.error;
+      if (plainRetry) {
+        audioEl.__vmuSkipFx = true;
+        audioEl.removeAttribute('crossorigin');
+        audioEl.src = url;
+      }
       audioEl.addEventListener('error', () => {
         if (!overlay || overlay.audioEl !== audioEl) return;
         if (!plainRetry && audioEl.crossOrigin) {
@@ -5720,17 +5857,16 @@
       const source = { audioEl, nativeEl, forSlotKey: slotKey, mode: 'community', match, userPaused: false,
         failSwallowed: originalFailed, started: false };
       overlay = source;
-      audioEl.muted = true;
       audioEl.addEventListener('playing', () => {
         if (overlay !== source || !overlayIsSource() || source.userPaused) return;
         clearTimeout(source.startTimer);
         source.startTimer = null;
         if (!source.started) {
           source.started = true;
+          audioEl.muted = false;
           if (source.nativeEl) {
             try { source.nativeEl.muted = true; source.nativeEl.pause(); } catch {}
           }
-          audioEl.muted = false;
           startNativeSwapButton();
           window.postMessage({ type: 'VKD_PREVIEW_SWAP_DONE', artist: match.artist, title: match.title }, '*');
         }
@@ -5760,6 +5896,9 @@
     // Backstop for whatever the .play() hook misses (autoplay that never
     // calls .play() directly, or _currentAudio updating after it) — cheap
     // enough to run often without a real cost.
-    setInterval(maybeSwap, 400);
+    setInterval(() => {
+      maybeSwap();
+      preloadNextReplacement();
+    }, 400);
   })();
 })();

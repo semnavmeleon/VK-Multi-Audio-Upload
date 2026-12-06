@@ -679,10 +679,10 @@ async function scanPlaylistsInHiddenTab(url, originalWindowId) {
   const tabId = win.tabs?.[0]?.id;
   try {
     if (!tabId) throw new Error('scan_window_no_tab');
-    await waitForTabComplete(tabId, 20000);
+    // The catalog can be ready while unrelated page resources are still loading.
     const result = await sendMessageWithRetry(tabId, { type: 'VMU_SCAN_PLAYLISTS' }, 30000);
     if (!result.ok) throw new Error(result.error || 'scan_failed');
-    return { ok: true, playlists: result.playlists || [] };
+    return { ok: true, playlists: result.playlists || [], complete: result.complete === true };
   } finally {
     chrome.windows.remove(win.id).catch(() => {});
   }
