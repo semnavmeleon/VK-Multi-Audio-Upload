@@ -3,7 +3,12 @@
   "name": "VK Multi Audio Upload",
   "version": "2.1",
   "description": "Мультизагрузка музыки во ВКонтакте + авто-плейлист + поиск дубликатов + скачивание плейлистов",
-  "permissions": ["downloads", "storage", "scripting", "debugger", "alarms"],
+  "permissions": ["downloads", "storage", "scripting", "debugger", "alarms", "offscreen"],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  },
+  "cross_origin_embedder_policy": { "value": "require-corp" },
+  "cross_origin_opener_policy": { "value": "same-origin" },
   "host_permissions": [
     "http://127.0.0.1:8765/*",
     "https://vk.ru/*",

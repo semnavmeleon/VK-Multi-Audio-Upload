@@ -86,6 +86,13 @@
 })();
 // Runs in page context — intercepts XHR/fetch and handles file/UI injection from content script
 (function () {
+  // Рабочие логи скрыты. Чтобы увидеть их в консоли: localStorage.vmu_debug = '1' и обновить страницу.
+  const console = (() => {
+    const real = globalThis.console;
+    let on = false;
+    try { on = localStorage.getItem('vmu_debug') === '1'; } catch {}
+    return on ? real : Object.assign({}, real, { log() {}, info() {}, debug() {} });
+  })();
   if (window.__vkMultiUploadInjected) return;
   window.__vkMultiUploadInjected = true;
 
@@ -102,13 +109,7 @@
   // in place, just unreachable by default.
   const USE_DIRECT_UPLOAD_PIPELINE = false;
 
-  // Page-context console.log is invisible to extension's MCP/devtools bridge;
-  // mirror crucial diagnostics into a window-accessible ring buffer.
-  window.__vmuTrace = window.__vmuTrace || [];
-  const trace = (...a) => {
-    try { window.__vmuTrace.push({ t: Date.now(), msg: a.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join(' ') }); if (window.__vmuTrace.length > 300) window.__vmuTrace.shift(); } catch {}
-    try { console.log(...a); } catch {}
-  };
+  const trace = (...a) => { try { console.log(...a); } catch {} };
 
   // ─── VK audio_api_unavailable URL deobfuscator ────────────────────────────────
   // VK serves obfuscated URLs of the form:
@@ -1671,6 +1672,22 @@
         break;
       }
 
+      // API воркера: треки плейлиста целиком, без DOM и без токена. Блокировку
+      // этот ответ ВК не сообщает, поэтому isBlocked: null.
+      case 'VMU_WORKER_TRACKS': {
+        const { ownerId, playlistId, accessHash, reqId } = e.data;
+        alLoadSection(ownerId, playlistId, null, undefined, accessHash || '')
+          .then(rows => window.postMessage({
+            type: 'VMU_WORKER_TRACKS_DONE', ok: true, reqId,
+            tracks: rows.map(row => ({
+              artist: decodeEntities(row[4]), title: decodeEntities(row[3]),
+              id: row[1] + '_' + row[0], isBlocked: null, duration: row[5] || 0,
+            })),
+          }, '*'))
+          .catch(err => window.postMessage({ type: 'VMU_WORKER_TRACKS_DONE', ok: false, reqId, error: String(err?.message || err) }, '*'));
+        break;
+      }
+
       case 'VKD_PLAYLIST_ORDER_MOVE': {
         const { ownerId, playlistId, after, before, reqId } = e.data;
         movePlaylist(ownerId, playlistId, after, before)
@@ -1770,14 +1787,19 @@
 
       case 'VKD_HLS_DOWNLOAD': {
         const { url, trackId, returnBuffer, concurrency } = e.data;
-        const onProgress = (done, total) => {
-          window.postMessage({ type: 'VKD_HLS_PROGRESS', trackId, done, total }, '*');
+        // bytes = segment bytes fetched so far: the single-track panel shows
+        // size, speed and an estimated total from it
+        const onProgress = (done, total, bytes) => {
+          window.postMessage({ type: 'VKD_HLS_PROGRESS', trackId, done, total, bytes }, '*');
         };
-        const cancelToken = { cancelled: false };
+        // abort() cuts the segment requests already in flight too, so a cancel
+        // stops at once instead of after the current batch of segments
+        const ac = new AbortController();
+        const cancelToken = { cancelled: false, signal: ac.signal, abort: () => ac.abort() };
         __vmuSoloDlCancel.set(trackId, cancelToken);
         downloadHlsAsBlob(url, onProgress, cancelToken, concurrency).then(async result => {
           __vmuSoloDlCancel.delete(trackId);
-          const msg = { type: 'VKD_HLS_DOWNLOAD_DONE', ok: true, trackId, ext: result.ext };
+          const msg = { type: 'VKD_HLS_DOWNLOAD_DONE', ok: true, trackId, ext: result.ext, size: result.blob?.size || 0 };
           const transfers = [];
           if (returnBuffer && result.blob) {
             const buf = await result.blob.arrayBuffer();
@@ -1789,7 +1811,7 @@
           window.postMessage(msg, '*', transfers);
         }).catch(err => {
           __vmuSoloDlCancel.delete(trackId);
-          const aborted = err.message === '__SOLO_CANCELLED__';
+          const aborted = err.message === '__SOLO_CANCELLED__' || err.name === 'AbortError';
           window.postMessage({ type: 'VKD_HLS_DOWNLOAD_DONE', ok: false, trackId, aborted, error: err.message }, '*');
         });
         break;
@@ -1797,12 +1819,32 @@
 
       case 'VKD_FETCH_BLOB': {
         const { url, trackId, returnBuffer } = e.data;
+        const wantProgress = !!e.data.progress;
         const ac = new AbortController();
         __vmuSoloDlCancel.set(trackId, { cancelled: false, abort: () => ac.abort() });
         origFetch(url, { headers: { Referer: 'https://vk.com/' }, signal: ac.signal })
-          .then(resp => {
+          .then(async resp => {
             if (!resp.ok) throw new Error('fetch failed: ' + resp.status);
-            return resp.blob();
+            if (!wantProgress || !resp.body) return resp.blob();
+            // Read the body in chunks to report loaded/total (single-track
+            // panel); the blob comes out the same as resp.blob() would give.
+            const total = Number(resp.headers.get('content-length')) || 0;
+            const reader = resp.body.getReader();
+            const parts = [];
+            let loaded = 0, lastPost = 0;
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              parts.push(value);
+              loaded += value.byteLength;
+              const now = performance.now();
+              if (now - lastPost > 150) {
+                lastPost = now;
+                window.postMessage({ type: 'VKD_FETCH_PROGRESS', trackId, loaded, total }, '*');
+              }
+            }
+            window.postMessage({ type: 'VKD_FETCH_PROGRESS', trackId, loaded, total }, '*');
+            return new Blob(parts, { type: resp.headers.get('content-type') || '' });
           })
           .then(async blob => {
             __vmuSoloDlCancel.delete(trackId);
@@ -1901,7 +1943,7 @@
   async function downloadHlsAsBlob(m3u8Url, onProgress, cancelToken, concurrency) {
     // Fix doubled /index.m3u8 (content.js may append it when URL already has .m3u8?query)
     m3u8Url = m3u8Url.replace(/(\.m3u8[^/]*?)\/index\.m3u8$/, '$1');
-    const hlsFetch = (url) => origFetch(url, { headers: { Referer: 'https://vk.com/' } });
+    const hlsFetch = (url) => origFetch(url, { headers: { Referer: 'https://vk.com/' }, signal: cancelToken?.signal });
 
     const m3u8Resp = await hlsFetch(m3u8Url);
     if (!m3u8Resp.ok) throw new Error('m3u8 fetch failed: ' + m3u8Resp.status);
@@ -1994,6 +2036,7 @@
     // `chunks` by index, then concatenated in original playlist order below.
     const chunks = new Array(segments.length);
     let doneCount = 0;
+    let bytesDone = 0;
     let nextSeg = 0;
     // Capped higher than the general download-threads dial (max 10): each
     // segment is small (a few seconds of audio) and the wait is dominated by
@@ -2010,6 +2053,7 @@
         const resp = await hlsFetch(seg.url);
         if (!resp.ok) throw new Error(`segment ${i} failed: ${resp.status}`);
         let data = await resp.arrayBuffer();
+        bytesDone += data.byteLength;
 
         if (seg.key && decryptionAvailable) {
           const cryptoKey = await getKey(seg.key.uri);
@@ -2031,7 +2075,7 @@
         chunks[i] = data;
         doneCount++;
         if (typeof onProgress === 'function') {
-          try { onProgress(doneCount, segments.length); } catch {}
+          try { onProgress(doneCount, segments.length, bytesDone); } catch {}
         }
         // Lighter courtesy pause than the old sequential loop's — the
         // concurrency cap above is now doing most of the throttling, this
@@ -2474,6 +2518,9 @@
     const res = await fetch(`https://web.api.vk.ru/method/${method}?v=5.285&client_id=${auth.clientId}`, {
       method: 'POST',
       signal,
+      // Cookies, like VK's own client sends: without them the same token is
+      // refused behind a VPN ("given to another ip address").
+      credentials: 'include',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ ...params, access_token: auth.access_token }).toString(),
     });
@@ -2500,6 +2547,7 @@
       try {
         const res = await fetch(`https://web.api.vk.ru/method/${method}?v=5.285&client_id=${auth.clientId}`, {
           method: 'POST',
+          credentials: 'include',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
           body: new URLSearchParams({ ...params, access_token: auth.access_token }).toString(),
         });
@@ -3096,10 +3144,16 @@
     if (dialog.closest('.popup_box_container') !== draftBox) throw new Error('playlist_editor_changed');
     const titleEl = dialog.querySelector('#ape_pl_name, input.ape_pl_input');
     const descEl = dialog.querySelector('#ape_pl_description, textarea.ape_pl_input');
-    if (descEl) setVal(descEl, description || '');
-    setVal(titleEl, title);
-    await pause(100);
-    if (!titleEl.isConnected || titleEl.value.trim() !== title.trim()) throw new Error('playlist_title_not_applied');
+    // При первом открытии окна после загрузки страницы ВК дорисовывает форму и
+    // примерно через 150 мс стирает вписанное: повторяем, пока не удержится.
+    for (let attempt = 1; ; attempt++) {
+      if (descEl) setVal(descEl, description || '');
+      setVal(titleEl, title);
+      await pause(400);
+      if (!titleEl.isConnected) throw new Error('playlist_title_not_applied');
+      if (titleEl.value.trim() === title.trim()) break;
+      if (attempt === 3) throw new Error('playlist_title_not_applied');
+    }
 
     let responseText = null;
     const onCapture = text => { responseText = text; };
@@ -4218,30 +4272,6 @@
       // current track.
       if (fxNeeded() && !wasActive && lastAudioEl) attachFx(lastAudioEl);
       applyToAll();
-    });
-
-    // Debug accessor — reads live AudioParam values straight off the graph
-    // (rather than the `fx` settings mirror), plus the last reported gain
-    // reduction. Non-zero reduction while a track plays is the ground-truth
-    // signal that the limiter is actually doing something, not just that its
-    // parameters got set.
-    window.__vmuAudioFxDebug = () => [...attachedEls].map(el => {
-      const g = graphs.get(el);
-      if (!g) return null;
-      const val = name => g.limiter.parameters.get(name)?.value;
-      return {
-        limiterEnabled, compEnabled, eqEnabled,
-        chainOrder: val('chainOrder'),
-        threshold: val('threshold'), ratio: val('ratio'), attack: val('attack'), release: val('release'),
-        knee: val('knee'), ceiling: val('ceiling'), ceilingR: val('ceilingR'), limRelease: val('limRelease'), limGain: val('limGain'),
-        inputGain: val('inputGain'), outputGain: val('outputGain'),
-        style: val('style'), autoRelease: val('autoRelease'), truePeakMode: val('truePeakMode'), oversampling: val('oversampling'),
-        meteringActive: val('meteringActive'), autoGain: val('autoGain'), processingMode: val('processingMode'),
-        lastMeterDb, lastLimMeterDb, lastInputPeakDb, lastTruePeakDb,
-        lastMomentaryLufs, lastShortTermLufs, lastIntegratedLufs, lastLra, lastAutoGainTrimDb,
-        bands: EQ_FREQS.map((_, i) => ({ freq: val('freq' + i), gain: val('band' + i), q: val('q' + i) })),
-        ctxState: ctx && ctx.state,
-      };
     });
   })();
 

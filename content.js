@@ -86,6 +86,13 @@
 })();
 (function () {
   'use strict';
+  // Рабочие логи скрыты. Чтобы увидеть их в консоли: localStorage.vmu_debug = '1' и обновить страницу.
+  const console = (() => {
+    const real = globalThis.console;
+    let on = false;
+    try { on = localStorage.getItem('vmu_debug') === '1'; } catch {}
+    return on ? real : Object.assign({}, real, { log() {}, info() {}, debug() {} });
+  })();
 
   // ─── inject page-context script ──────────────────────────────────────────────
   const s = document.createElement('script');
@@ -173,7 +180,11 @@
     }
     if (e.data?.type === 'VKD_HLS_PROGRESS') {
       const cb = hlsProgressHandlers.get(e.data.trackId);
-      if (cb) cb(e.data.done, e.data.total);
+      if (cb) cb(e.data.done, e.data.total, e.data.bytes);
+    }
+    if (e.data?.type === 'VKD_FETCH_PROGRESS') {
+      const cb = fetchProgressHandlers.get(e.data.trackId);
+      if (cb) cb(e.data.loaded, e.data.total);
     }
     if (e.data?.type === 'VKD_TRACK') {
       const t = e.data.track;
@@ -395,6 +406,10 @@
   });
 
   const isMP3 = (f) => f.type === 'audio/mpeg' || f.name.toLowerCase().endsWith('.mp3');
+  // Anything the built-in decoder can read; non-MP3 files are converted to MP3 before upload.
+  const AUDIO_EXT_RE = /\.(mp3|wav|wave|flac|m4a|m4b|mp4|aac|ogg|oga|opus|wma|aif|aiff|aifc|ape|wv|mka|webm|ac3|eac3|alac)$/i;
+  const isAudioFile = (f) => isMP3(f) || f.type.startsWith('audio/') || AUDIO_EXT_RE.test(f.name);
+  const UPLOAD_ACCEPT = 'audio/*,.mp3,.wav,.flac,.m4a,.m4b,.aac,.ogg,.oga,.opus,.wma,.aif,.aiff,.aifc,.ape,.wv,.mka,.webm,.ac3,.eac3,.alac';
   const fmtSize = (b) => b < 1048576 ? (b / 1024).toFixed(0) + ' KB' : (b / 1048576).toFixed(1) + ' MB';
   const escHtml = (s) => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
   // Small "?" badge with a shared tooltip, used throughout the audio-FX panel.
@@ -415,6 +430,467 @@
 
   // ─── settings ────────────────────────────────────────────────────────────────
   const SETTINGS_KEY = 'vmu_settings_v2';
+  const AUDIOPROC_KEY = 'audioProcessingV1';
+
+  // Single source of truth for all audio-constructor operations.
+  // IDs match the desktop presets and the browser renderer.
+  // fields: list of param descriptors; needsFile: file-role name if op needs an extra file.
+  const procNumber = (id, label, def, min, max, step = 1) => ({ id, label, type: 'number', def, min, max, step });
+  const procSelect = (id, label, options, def = 0, values = options) => ({ id, label, type: 'select', options, values, def });
+  const procToggle = (id, label, def = false) => ({ id, label, type: 'boolean', def });
+  // Every operation, in the order the renderer applies them (do not reorder: the
+  // steps of a job follow this array). How they are laid out on screen is
+  // PROC_LAYOUT below — the same tabs, group titles, wording and option names as
+  // the desktop application, so a setting looks the same in both.
+  //   name        short name — chips, error messages
+  //   title       group title as in the desktop window (card heading)
+  //   label       text next to the switch when it stands on its own (default «Включить»)
+  //   tip         the desktop tooltip (shown on the «?»)
+  //   pre         extra control row before the parameters
+  //   inline      [fieldId, opId]: another operation's switch shown after that parameter
+  // fields: label (as in the desktop), tip, showIf / enableIf (like the desktop
+  // hiding the custom-duration row / greying the harmonics), ui = special control.
+  const infraHarmonic = p => ['harmonic', 'maximum'].includes(p.vk_infrasonic_mode);
+  const PROC_OPS = [
+    { id: 'cut_fragment', name: 'Вырезать фрагмент', title: 'Вырезать фрагмент', fields: [
+      { id: 'cut_position_percent', label: 'Позиция (%)', type: 'number', min: 0, max: 100, step: 1, def: 50 },
+      { id: 'cut_duration', label: 'Длина (с)', type: 'number', min: 0.1, max: 30, step: 0.1, def: 2 },
+    ]},
+    { id: 'trim_silence', name: 'Обрезка начальной тишины', title: 'Обрезка начальной тишины',
+      note: 'silencedetect находит реальный конец тишины', fields: [
+      { id: 'trim_duration', label: 'Макс. обрезать (с)', type: 'number', min: 0.1, max: 60, step: 0.5, def: 5 },
+      { id: 'trim_silence_threshold', label: 'Порог тишины (dBFS)', type: 'number', min: -90, max: -20, step: 1, def: -60 },
+    ]},
+    { id: 'merge', name: 'Объединить с треком', title: 'Объединить с треком', needsFile: 'extra_track_path', fields: [] },
+    { id: 'overlay', name: 'Наложение аудиодорожки', title: 'Наложение аудиодорожки (поверх основного трека)', needsFile: 'overlay_path', fields: [
+      { id: 'overlay_volume', label: 'Громкость доп. трека', type: 'number', min: 0, max: 2, step: 0.1, def: 0.5 },
+    ]},
+    { id: 'insert_audio', name: 'Вставка аудио', title: 'Вставить аудио в точку трека (без наложения)', needsFile: 'insert_audio_path', fields: [
+      { id: 'insert_position_sec', label: 'Позиция вставки (с)', type: 'number', min: 0, max: 9999, step: 0.5, def: 10 },
+    ]},
+    { id: 'silence', name: 'Тишина в конец', title: 'Добавить тишину в конец', fields: [
+      { id: 'silence_duration', label: 'Секунд', type: 'number', min: 1, max: 300, step: 1, def: 45 },
+    ]},
+    { id: 'speed', name: 'Изменение темпа', title: 'Изменение темпа', fields: [
+      { id: 'speed_value', label: 'Коэффициент', type: 'number', min: 0.5, max: 2.0, step: 0.05, def: 1.0 },
+    ]},
+    { id: 'pitch', name: 'Сдвиг тона', title: 'Сдвиг тона (полутоны)', fields: [
+      { id: 'pitch_value', label: 'Полутонов', type: 'number', min: -12, max: 12, step: 0.5, def: 0.5 },
+    ]},
+    { id: 'eq', name: 'Эквалайзер', title: 'Эквалайзер', fields: [
+      { id: 'eq_type', label: 'Тип', type: 'select',
+        options: ['Пользовательский', 'Срез мидов (1–2 кГц)', 'Подъём высоких (8 кГц)'], def: 0 },
+      { id: 'eq_value', label: 'Усиление (dB)', type: 'number', min: -20, max: 20, step: 0.5, def: -2.0 },
+    ]},
+    { id: 'loudnorm', name: 'Нормализация громкости', title: 'Нормализация громкости (EBU R128)', fields: [
+      { id: 'loudnorm_target', label: 'Цель LUFS', type: 'number', min: -35, max: -5, step: 0.5, def: -14.0 },
+    ]},
+    // the desktop's volume dial: lives in the output settings, not in a tab
+    { id: 'output_volume', name: 'Громкость вывода', title: 'Громкость вывода', fields: [
+      { id: 'output_volume', label: 'Множитель', type: 'number', min: 0, max: 2, step: 0.01, def: 1 },
+    ]},
+    { id: 'fade_out', name: 'Затухание в конце', title: 'Затухание в конце (Fade Out)', fields: [
+      { id: 'fade_duration', label: 'Длина (с)', type: 'number', min: 0.5, max: 60, step: 0.5, def: 5 },
+    ]},
+    { id: 'midside_processing', name: 'Mid/Side обработка', title: 'Mid/Side обработка', fields: [
+      { id: 'midside_mid_gain', label: 'Mid (dB)', type: 'number', min: -20, max: 20, step: 0.5, def: -3 },
+      { id: 'midside_side_gain', label: 'Side (dB)', type: 'number', min: -20, max: 20, step: 0.5, def: 2 },
+    ]},
+    { id: 'saturation', name: 'Аналоговое насыщение', title: 'Аналоговое насыщение', fields: [
+      { id: 'saturation_drive', label: 'Drive', type: 'number', min: 1, max: 5, step: 0.1, def: 1.5 },
+      { id: 'saturation_mix', label: 'Mix', type: 'number', min: 0, max: 1, step: 0.01, def: 0.15 },
+    ]},
+    { id: 'concert_emulation', name: 'Концертная эмуляция', title: 'Концертная эмуляция', fields: [
+      { id: 'concert_intensity', label: 'Интенсивность', type: 'select',
+        options: ['light', 'medium', 'heavy'], values: ['light', 'medium', 'heavy'], def: 1 },
+    ]},
+    { id: 'phase_invert', name: 'Инверсия фазы', title: 'Инверсия фазы', fields: [
+      { id: 'phase_invert_strength', label: 'Сила (0–1)', type: 'number', min: 0.1, max: 1, step: 0.1, def: 1 },
+    ]},
+    { id: 'phase_scramble', name: 'Фазовый скремблинг', title: 'Фазовый скремблинг', fields: [
+      { id: 'phase_scramble_speed', label: 'Скорость', type: 'number', min: 0.1, max: 20, step: 0.1, def: 2 },
+    ]},
+    { id: 'dc_shift', name: 'DC-сдвиг', title: 'DC-сдвиг', fields: [
+      { id: 'dc_shift_value', label: 'Смещение', type: 'number', min: 0.000001, max: 0.01, step: 0.000001, def: 0.000005 },
+    ]},
+    { id: 'resample_drift', name: 'Дрейф частоты дискретизации', title: 'Дрейф частоты дискретизации',
+      inline: ['resample_drift_amount', 'drift_variable'], fields: [
+      { id: 'resample_drift_amount', label: 'Дрейф (%)', type: 'number', min: -2, max: 2, step: 0.05, def: 0.3,
+ },
+    ]},
+    { id: 'drift_variable', name: 'Переменный drift', label: 'Переменный drift (вибрато 0.08 Гц)',
+ fields: [] },
+    { id: 'micro_pitch', name: 'Микросдвиг тональности', title: 'Микросдвиг тональности', fields: [
+      { id: 'micro_pitch_cents', label: 'Сдвиг (центов)', type: 'number', min: 0.5, max: 12, step: 0.5, def: 4 },
+      { id: 'micro_pitch_random_sign', label: 'Случайный знак (±) — каждый трек по-разному', type: 'boolean', def: false,
+ },
+    ]},
+    { id: 'haas_delay', name: 'Haas-задержка', title: 'Haas-задержка (стерео расширение)', fields: [
+      { id: 'haas_delay_ms', label: 'Задержка (мс)', type: 'number', min: 1, max: 40, step: 0.5, def: 15 },
+    ]},
+    { id: 'ultrasonic_noise', name: 'Ультразвуковой шум', title: 'Ультразвуковой шум', fields: [
+      { id: 'ultrasonic_freq', label: 'Частота (Гц)', type: 'number', min: 18000, max: 22000, step: 1, def: 21000 },
+      { id: 'ultrasonic_level', label: 'Уровень', type: 'number', min: 0.0001, max: 0.01, step: 0.0001, def: 0.001 },
+    ]},
+    { id: 'dither_attack', name: 'Дизеринг-атака', title: 'Дизеринг-атака', fields: [
+      { id: 'dither_method', label: 'Метод', type: 'select',
+        options: ['triangular_hp', 'triangular', 'rectangular', 'shaped'], values: ['triangular_hp', 'triangular', 'rectangular', 'shaped'], def: 0 },
+    ]},
+    { id: 'id3_padding_attack', name: 'ID3 Padding Attack', title: 'ID3 Padding Attack', fields: [
+      { id: 'id3_padding_bytes', label: 'Байт', type: 'number', min: 64, max: 2048, step: 1, def: 512 },
+    ]},
+    { id: 'spectral_masking', name: 'Спектральное маскирование', title: 'Спектральное маскирование', fields: [
+      { id: 'spectral_mask_sensitivity', label: 'Чувств.', type: 'number', min: 0.1, max: 3, step: 0.1, def: 0.8 },
+      { id: 'spectral_mask_attenuation', label: 'Ослабл. (dB)', type: 'number', min: 1, max: 30, step: 1, def: 12 },
+      { id: 'spectral_mask_peaks', label: 'Пиков макс.', type: 'number', min: 1, max: 27, step: 1, def: 10 },
+    ]},
+    { id: 'psychoacoustic_noise', name: 'Психоакустическая диффузия', title: 'Психоакустическая диффузия', fields: [
+      { id: 'psychoacoustic_intensity', label: 'Интенсивность', type: 'number', min: 0.00001, max: 0.005, step: 0.00001, def: 0.0003 },
+    ]},
+    { id: 'temporal_jitter', name: 'Временной джиттер', title: 'Временной джиттер', fields: [
+      { id: 'jitter_intensity', label: 'Интенсивность', type: 'number', min: 0.0001, max: 0.1, step: 0.0001, def: 0.002 },
+      { id: 'jitter_frequency', label: 'Частота (Гц)', type: 'number', min: 0.1, max: 20, step: 0.1, def: 0.5 },
+    ]},
+    { id: 'spectral_jitter', name: 'Спектральный джиттер', title: 'Спектральный джиттер (notch-фильтры)', pre: 'sjmode', fields: [
+      { id: 'spectral_jitter_count', label: 'Кол-во нотчей', type: 'number', min: 1, max: 50, step: 1, def: 5 },
+      { id: 'spectral_jitter_attenuation', label: 'Ослабл. (dB)', type: 'number', min: 1, max: 40, step: 0.5, def: 15 },
+      { id: 'sj_adaptive', label: 'Адаптивные частоты (пики спектра трека)', type: 'boolean', def: false,
+ },
+      { id: 'sj_temporal', label: 'Временна́я модуляция (±1.5 dB, 0.15 Гц)', type: 'boolean', def: false,
+ },
+      { id: 'sj_boost', label: 'Компенсирующий буст (+0.5 dB на F×1.5)', type: 'boolean', def: false,
+ },
+      { id: 'spectral_jitter_manual_config', label: 'Фильтры', type: 'bands', ui: 'sjrows', def: '' },
+    ]},
+    { id: 'fp_jitter', name: 'Fingerprint jitter', title: 'Fingerprint jitter (обход отпечатка без потерь качества)', pre: 'fpjpresets',
+ fields: [
+      { id: 'fp_jitter_time_mode', label: 'Сдвиг базы', type: 'select',
+        options: ['Случайно (детюн или темп)', 'Микро-детюн', 'Темп (rubberband)'], values: ['random', 'detune', 'tempo'], def: 0,
+ },
+      { id: 'fp_jitter_detune_pct', label: 'Детюн (%)', type: 'number', min: 0.1, max: 1.5, step: 0.05, def: 0.6,
+ },
+      { id: 'fp_jitter_tempo_pct', label: 'Темп (%)', type: 'number', min: 0.5, max: 6, step: 0.1, def: 3,
+ },
+      { id: 'fp_jitter_bands', label: 'Полос EQ', type: 'number', min: 8, max: 40, step: 1, def: 20 },
+      { id: 'fp_jitter_depth', label: 'Глубина (dB)', type: 'number', min: 0.5, max: 4, step: 0.1, def: 1.5 },
+      { id: 'fp_jitter_mod', label: 'Медленная модуляция усиления полос', type: 'boolean', def: false,
+ },
+      { id: 'fp_jitter_mod_rate', label: 'Скорость мод. (Гц)', type: 'number', min: 0.02, max: 0.5, step: 0.01, def: 0.10 },
+    ]},
+    { id: 'vk_infrasonic', name: 'VK Инфразвук', title: 'VK Инфразвук', fields: [
+      { id: 'vk_infrasonic_mode', label: 'Режим', type: 'select',
+        options: ['simple', 'modulated', 'phase', 'harmonic', 'maximum'], values: ['simple', 'modulated', 'phase', 'harmonic', 'maximum'], def: 1 },
+      { id: 'vk_infrasonic_waveform', label: 'Форма волны', type: 'select',
+        options: ['sine', 'triangle', 'square'], values: ['sine', 'triangle', 'square'], def: 0 },
+      { id: 'vk_infrasonic_freq', label: 'Частота (Гц)', type: 'number', min: 1, max: 20, step: 0.5, def: 18 },
+      { id: 'vk_infrasonic_amplitude', label: 'Амплитуда', type: 'number', min: 0.01, max: 1, step: 0.01, def: 0.35 },
+      { id: 'vk_infrasonic_mod_freq', label: 'Частота мод.', type: 'number', min: 0.01, max: 5, step: 0.01, def: 0.08 },
+      { id: 'vk_infrasonic_mod_depth', label: 'Глубина мод.', type: 'number', min: 0, max: 1, step: 0.05, def: 0.3 },
+      { id: 'vk_infrasonic_phase_shift', label: 'Фаза (рад.)', type: 'number', min: 0, max: 6.28, step: 0.01, def: 0 },
+      { id: 'vk_infrasonic_adaptive_amplitude', label: 'Адаптивная амплитуда', type: 'boolean', def: true },
+      { id: 'vk_infrasonic_harmonics', label: 'Гармоники (h2, h3, h4)', type: 'harmonics', ui: 'harm3', def: '0.15 0.07 0.03', enableIf: infraHarmonic },
+    ]},
+    { id: 'broken_duration', name: 'Сломанная длительность', title: 'Сломанная длительность (метаданные)', fields: [
+      { id: 'broken_type', label: 'Тип', type: 'select',
+        options: ['Очень большая', 'Очень маленькая', 'Случайная', 'Максимум', 'Пользовательская', 'Нулевая', 'Переполнение (overflow)'],
+        values: [0, 1, 2, 3, 4, 5, 6], def: 0,
+        tip: '«Очень большая» — 6…24 ч, «Случайная» — 1…24 ч, «Максимум» и\n«Переполнение» — ровно 24 ч, «Пользовательская» — не меньше 1 ч.\nОбход VK ломается при длительности меньше часа, поэтому\n«Очень маленькая» и «Нулевая» намеренно остаются вне этого правила.' },
+      { id: 'broken_custom_sec', label: 'Длительность', type: 'number', ui: 'hms', min: 3600, max: 89999, step: 1, def: 3600, showIf: p => p.broken_type === 4 },
+      { id: 'broken_corrupt_toc', label: 'Испортить TOC (таблицу поиска)', type: 'boolean', def: false,
+ },
+      { id: 'broken_corrupt_lame', label: 'Испортить LAME расширение (delay/padding)', type: 'boolean', def: false,
+ },
+      { id: 'broken_corrupt_vbri', label: 'Испортить VBRI заголовок (если есть)', type: 'boolean', def: false,
+ },
+      { id: 'broken_multi_tlen', label: 'Множественные TLEN + PRIV фреймы', type: 'boolean', def: false,
+ },
+    ]},
+    { id: 'fake_metadata', name: 'Фейковые метаданные', label: 'Фейковые метаданные (случайный comment)', fields: [] },
+    { id: 'reorder_tags', name: 'Порядок ID3-тегов', label: 'Перемешать порядок ID3-тегов', fields: [] },
+    { id: 'bitrate_jitter', name: 'Джиттер битрейта', label: 'Джиттер битрейта (случайный из 192/224/256/320)', fields: [] },
+    { id: 'frame_shift', name: 'Xing/Info заголовок', label: 'Удалить Xing/Info заголовок',
+      tip: 'Конфликтует со «Сломанной длительностью»: без Xing/Info подделать\nдлительность нельзя, поэтому при включённой сломанной длительности\nзаголовок НЕ удаляется (в лог пишется предупреждение).', fields: [] },
+    { id: 'embed_text', name: 'Текст трека (USLT)', title: 'Вшить текст трека', label: 'Вшить текст трека (лирика, тег USLT)',
+      tip: 'Записывает указанный текст в ID3-фрейм USLT (Unsynchronised Lyrics). Именно его ВК показывает в панели «Показать текст» при прослушивании.', fields: [
+      { id: 'embed_text_value', label: 'Текст трека', type: 'text', def: '', placeholder: 'Текст трека, который будет отображаться в ВК (кнопка «Тт»)' },
+    ]},
+  ];
+
+  // Tabs of the pane, as in the desktop window. A card is one operation (title,
+  // switch «Включить», parameters) or a titled bundle of switches.
+  const PROC_LAYOUT = [
+    { id: 'basic', title: 'Базовые', cards: ['pitch', 'speed', 'eq', 'silence', 'loudnorm'] },
+    { id: 'spectral', title: 'Спектральные', cards: ['phase_invert', 'phase_scramble', 'dc_shift', 'resample_drift', 'micro_pitch',
+      'haas_delay', 'ultrasonic_noise', 'dither_attack', 'id3_padding_attack'] },
+    { id: 'texture', title: 'Текстурные', cards: ['spectral_masking', 'concert_emulation', 'midside_processing', 'psychoacoustic_noise',
+      'saturation', 'temporal_jitter', 'spectral_jitter', 'fp_jitter', 'vk_infrasonic'] },
+    { id: 'advanced', title: 'Продвинутые', cards: ['trim_silence', 'cut_fragment', 'fade_out', 'merge', 'overlay', 'insert_audio', 'broken_duration'] },
+    { id: 'technical', title: 'Технические', cards: [
+      { title: 'Метаданные и теги', ops: ['fake_metadata', 'reorder_tags'] },
+      'embed_text',
+      { title: 'Битрейт и кодирование', ops: ['bitrate_jitter', 'frame_shift'] },
+    ]},
+  ];
+  // which tab shows an operation (for the badges and for jumping from a chip)
+  function procTabOf(opId) {
+    if (opId === 'output_volume') return 'output';
+    if (opId === 'drift_variable') opId = 'resample_drift';
+    for (const tab of PROC_LAYOUT) {
+      if (tab.cards.some(c => typeof c === 'string' ? c === opId : c.ops.includes(opId))) return tab.id;
+    }
+    return 'basic';
+  }
+
+
+  // «Спектральный джиттер → Конструктор»: пресеты и пул частот — как в десктопе.
+  const PROC_SJ_PRESETS = [
+    ['Мягкий', [[630, 3, 1.5], [3150, 4, 1.5]]],
+    ['Лёгкий', [[400, 5, 2], [1600, 6, 2], [6300, 5, 2]]],
+    ['Средний', [[250, 8, 2.5], [800, 9, 2.5], [2500, 8, 2.5], [8000, 7, 2], [12500, 6, 1.5]]],
+    ['Сильный', [[120, 12, 3], [400, 14, 3], [1000, 15, 3], [3150, 14, 3], [6300, 12, 2.5], [10000, 10, 2]]],
+    ['Жёсткий', [[120, 18, 4], [250, 20, 4], [630, 22, 4], [1200, 20, 4], [2500, 20, 3.5], [4000, 18, 3.5], [8000, 18, 3], [12500, 15, 3]]],
+    ['Максимум', [[120, 25, 5], [250, 28, 5], [400, 30, 5], [800, 28, 5], [1200, 30, 5], [2000, 28, 4.5],
+      [3150, 28, 4.5], [5000, 25, 4], [8000, 25, 4], [10000, 22, 4], [12500, 20, 3.5]]],
+  ];
+  const PROC_SJ_POOL = [60, 80, 120, 160, 200, 250, 315, 400, 500, 630, 800, 1000, 1250, 1600, 2000, 2500, 3150, 4000,
+    5000, 6300, 7000, 8000, 9000, 10000, 12500, 14000, 16000, 18000, 20000];
+  // Пресеты Fingerprint jitter (значения — из замеров десктопа); включают операцию.
+  const PROC_FPJ_PRESETS = [
+    ['Невидимка',
+      { fp_jitter_time_mode: 'detune', fp_jitter_detune_pct: 1.0, fp_jitter_tempo_pct: 3.0, fp_jitter_bands: 20, fp_jitter_depth: 1.0, fp_jitter_mod: true, fp_jitter_mod_rate: 0.08 }],
+    ['Баланс',
+      { fp_jitter_time_mode: 'random', fp_jitter_detune_pct: 0.6, fp_jitter_tempo_pct: 3.0, fp_jitter_bands: 20, fp_jitter_depth: 1.5, fp_jitter_mod: true, fp_jitter_mod_rate: 0.10 }],
+    ['Сильный',
+      { fp_jitter_time_mode: 'tempo', fp_jitter_detune_pct: 0.6, fp_jitter_tempo_pct: 4.0, fp_jitter_bands: 24, fp_jitter_depth: 2.0, fp_jitter_mod: true, fp_jitter_mod_rate: 0.12 }],
+    ['Максимум',
+      { fp_jitter_time_mode: 'tempo', fp_jitter_detune_pct: 0.6, fp_jitter_tempo_pct: 5.0, fp_jitter_bands: 32, fp_jitter_depth: 3.0, fp_jitter_mod: true, fp_jitter_mod_rate: 0.15 }],
+  ];
+  // Строки конструктора (только состояние окна, в params не хранится): в params
+  // лежит готовый текст «частота ослабление Q» в spectral_jitter_manual_config.
+  let procSjRows = null;
+  let procSjMode = null;
+  const procSjParse = text => String(text || '').split(/\r?\n/).filter(line => line.trim())
+    .map(line => { const p = line.trim().split(/\s+/); return [p[0] ?? '', p[1] ?? '', p[2] ?? '']; });
+  const procSjSerialize = rows => rows.map(r => r.join(' ')).join('\n');
+  const procSjRowsHtml = rows => rows.map((r, i) => `<div class="vmu-proc-sjrow">` +
+    [['20', '20000', '50', 'Частота (Гц)'], ['1', '40', '0.5', 'Ослабление (dB)'], ['0.5', '10', '0.1', 'Q']].map(([min, max, step, name], c) =>
+      `<input type="number" class="vmu-sx-input" data-sj-row="${i}" data-sj-col="${c}" min="${min}" max="${max}" step="${step}" value="${escHtml(String(r[c]))}" aria-label="${name}">`).join('') +
+    `<button type="button" class="vmu-proc-sjdel" data-vmu-sj-del="${i}" title="Удалить фильтр" aria-label="Удалить фильтр">✕</button></div>`).join('');
+
+  const PROC_META_FIELDS = { title: 'Название', artist: 'Исполнитель', album: 'Альбом', year: 'Год', genre: 'Жанр' };
+  const PROC_QUALITY = procSelect('quality', 'Качество',
+    ['320 kbps (CBR)', '256 kbps (CBR)', '192 kbps (CBR)', '128 kbps (CBR)',
+      'VBR Высшее (Q0)', 'VBR Высокое (Q2)', 'VBR Среднее (Q4)', 'VBR Низкое (Q6)'],
+    0, ['320k', '256k', '192k', '128k', '0', '2', '4', '6']);
+  // The desktop app's own starting configuration (gui_qt.py on a clean start and
+  // its saved config.json): spectral jitter on with the «Мягкий» notches, broken
+  // duration on, 320 kbps CBR, lossless intermediates, original tags and cover
+  // kept (random titles stay off), master switch off. This is the neutral base
+  // that imports and loadAudioProc build on; a fresh install starts from
+  // AUDIOPROC_FIRST_RUN below instead.
+  const AUDIOPROC_DEFAULT = () => ({
+    version: 1, enabled: false,
+    ops: { spectral_jitter: true, broken_duration: true },
+    params: {
+      spectral_jitter: { spectral_jitter_count: '2', spectral_jitter_attenuation: '7', spectral_jitter_manual_config: '630 3 1.5\n3150 4 1.5' },
+      resample_drift: { resample_drift_amount: '1' },
+    },
+    render: { quality: '320k', lossless_intermediate: true, reencode: false },
+    meta: { enabled: false, fields: {}, modes: {}, preserveTags: true, cover: 'keep', randomTitle: false },
+  });
+  // What the extension starts with while nothing is saved yet (first run): the
+  // project's own upload preset, fixed on 2026-12-12 from the user's working
+  // setup — processing ON, spectral jitter (notches 630 Hz −3 dB Q1.5 and
+  // 3150 Hz −4 dB Q1.5, adaptive) and broken duration with all four
+  // corruptions, 320 kbps CBR without the lossless intermediate, and
+  // « [vk.com/reuploadunder]» appended to the title (other tags and the cover
+  // kept). Settings the user saves always win over it. Imports and the merge in
+  // loadAudioProc keep starting from the neutral AUDIOPROC_DEFAULT, so this
+  // title suffix never leaks into an imported preset.
+  const AUDIOPROC_FIRST_RUN = () => ({
+    ...AUDIOPROC_DEFAULT(),
+    enabled: true,
+    ops: { spectral_jitter: true, broken_duration: true },
+    params: {
+      spectral_jitter: { spectral_jitter_count: '2', spectral_jitter_manual_config: '630 3 1.5\n3150 4 1.5', sj_adaptive: true },
+      broken_duration: { broken_corrupt_lame: true, broken_corrupt_toc: true, broken_corrupt_vbri: true, broken_multi_tlen: true },
+      vk_infrasonic: { vk_infrasonic_adaptive_amplitude: false },
+    },
+    render: { quality: '320k', lossless_intermediate: false, reencode: false },
+    meta: {
+      enabled: true,
+      fields: { title: ' [vk.com/reuploadunder]' },
+      modes: { title: 'append', artist: 'keep', album: 'keep', year: 'keep', genre: 'keep' },
+      preserveTags: true, cover: 'keep', randomTitle: false,
+    },
+  });
+  let audioProc = AUDIOPROC_FIRST_RUN();
+  let procFiles = {};
+  // UI-only state of the «Обработка аудио» pane (not saved, not in presets).
+  let procSubTab = 'basic';
+  // Current parameter values of an op as the renderer reads them (defaults
+  // filled in, select values instead of indexes) — what showIf conditions see.
+  function procParamValues(op) {
+    const stored = audioProc.params[op.id] || {};
+    return Object.fromEntries(op.fields.map(f => {
+      const raw = stored[f.id];
+      if (f.type === 'select') {
+        const values = f.values || f.options.map((_, i) => i);
+        return [f.id, raw === undefined ? values[f.def] : values.includes(raw) ? raw : values[raw] ?? values[f.def]];
+      }
+      return [f.id, raw ?? f.def];
+    }));
+  }
+  let procPreviewCleanup;
+
+  async function loadAudioProc() {
+    try {
+      const saved = await chrome.storage.local.get(AUDIOPROC_KEY);
+      const legacy = saved[AUDIOPROC_KEY] ? null : localStorage.getItem(AUDIOPROC_KEY);
+      const p = saved[AUDIOPROC_KEY] || JSON.parse(legacy);
+      if (p?.version === 1) {
+        const defaults = AUDIOPROC_DEFAULT();
+        const modes = { ...p.meta?.modes };
+        for (const id of Object.keys(PROC_META_FIELDS)) {
+          modes[id] ??= p.meta?.clearFields?.includes(id) ? 'clear' : p.meta?.fields?.[id] ? 'set' : 'keep';
+        }
+        audioProc = { ...defaults, ...p, render: { ...defaults.render, ...(p.render || { quality: '0', lossless_intermediate: false }) },
+          meta: { ...defaults.meta, ...p.meta, modes, cover: p.meta?.cover || (p.meta?.replaceCover ? 'replace' : 'keep') } };
+        if (legacy) await chrome.storage.local.set({ [AUDIOPROC_KEY]: audioProc });
+        rebuildSettingsPanel();
+      }
+    } catch {}
+  }
+  function saveAudioProc() {
+    chrome.storage.local.set({ [AUDIOPROC_KEY]: audioProc }).catch(console.warn);
+  }
+
+  function snapshotAudioProc() {
+    if (!audioProc.enabled) return null;
+    return { ...structuredClone(audioProc), _files: { ...procFiles } };
+  }
+
+  function importDesktopAudioProc(preset) {
+    if (preset?.format === 'vmu-audio-processing' && preset.settings?.version === 1) {
+      const { enabled, ops, params, render, meta } = preset.settings;
+      if (!ops || !params || !render || !meta?.fields || !meta.modes) throw new Error('В пресете отсутствуют настройки обработки');
+      const result = AUDIOPROC_DEFAULT();
+      result.enabled = enabled === true;
+      for (const op of PROC_OPS) {
+        result.ops[op.id] = ops[op.id] === true;
+        result.params[op.id] = Object.fromEntries(op.fields
+          .filter(field => ['string', 'number', 'boolean'].includes(typeof params[op.id]?.[field.id]))
+          .map(field => [field.id, params[op.id][field.id]]));
+      }
+      if (PROC_QUALITY.values.includes(render.quality)) result.render.quality = render.quality;
+      result.render.lossless_intermediate = render.lossless_intermediate === true;
+      result.render.reencode = render.reencode === true;
+      result.meta.enabled = meta.enabled === true;
+      result.meta.preserveTags = meta.preserveTags !== false;
+      result.meta.randomTitle = meta.randomTitle === true;
+      result.meta.cover = ['keep', 'replace', 'remove'].includes(meta.cover) ? meta.cover : 'keep';
+      for (const id of Object.keys(PROC_META_FIELDS)) {
+        if (typeof meta.fields[id] === 'string') result.meta.fields[id] = meta.fields[id];
+        if (['keep', 'set', 'append', 'clear'].includes(meta.modes[id])) result.meta.modes[id] = meta.modes[id];
+      }
+      return result;
+    }
+    const config = preset?.settings || preset;
+    if (!config || typeof config !== 'object' || Array.isArray(config) ||
+        (!config.methods && config.output_volume === undefined)) {
+      throw new Error('В файле нет настроек обработки настольной версии');
+    }
+    const result = AUDIOPROC_DEFAULT();
+    result.enabled = true;
+    for (const op of PROC_OPS) {
+      result.ops[op.id] = op.id === 'output_volume' ? typeof config.output_volume === 'number' && config.output_volume !== 1 :
+        config.methods?.[op.id] === true || config[op.id] === true;
+      const params = result.params[op.id] = {};
+      for (const field of op.fields) {
+        const value = config[field.id];
+        if (field.type === 'bands' && value?.mode !== 'manual' &&
+            Array.isArray(config.spectral_jitter_fixed_frequencies)) {
+          params[field.id] = config.spectral_jitter_fixed_frequencies.map(freq =>
+            [freq, config.spectral_jitter_fixed_attenuation ?? config.spectral_jitter_attenuation ?? 15, value?.fixed_width ?? 2].join(' ')).join('\n');
+          continue;
+        }
+        if (value === undefined || value === null) continue;
+        if (field.type === 'harmonics' && Array.isArray(value)) {
+          params[field.id] = value.join(' ');
+        } else if (field.type === 'bands' && value.mode === 'manual') {
+          params[field.id] = (value.frequencies || []).map((freq, i) =>
+            [freq, value.attenuations?.[i] ?? config.spectral_jitter_attenuation ?? 15, value.widths?.[i] ?? 2].join(' ')).join('\n');
+        } else if (field.type === 'text') {
+          if (typeof value === 'string') params[field.id] = value;
+        } else if (['number', 'select', 'boolean'].includes(field.type)) {
+          params[field.id] = procFieldValue(field, value);
+        }
+      }
+    }
+    if (PROC_QUALITY.values.includes(config.quality)) result.render.quality = config.quality;
+    result.render.lossless_intermediate = config.lossless_intermediate !== false;
+    result.render.reencode = !Object.values(result.ops).some(Boolean);
+    result.meta.preserveTags = config.preserve_metadata !== false;
+    result.meta.randomTitle = config.rename_files === true;
+    result.meta.cover = config.selected_cover_path ? 'replace' : config.preserve_cover === false ? 'remove' : 'keep';
+    for (const id of Object.keys(PROC_META_FIELDS)) {
+      if (typeof config[id] === 'string' && config[id]) {
+        result.meta.fields[id] = config[id];
+        result.meta.modes[id] = config['_append_' + id] ? 'append' : 'set';
+      }
+    }
+    result.meta.enabled = result.meta.randomTitle || !result.meta.preserveTags || result.meta.cover !== 'keep' || Object.keys(result.meta.fields).length > 0;
+    return result;
+  }
+
+  function downloadProcBlob(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  }
+
+  function procFieldValue(field, raw) {
+    raw ??= field.type === 'select' && field.values ? field.values[field.def] : field.def;
+    if (field.type === 'number') {
+      const value = typeof raw === 'string' && !raw.trim() ? NaN : Number(raw);
+      if (!Number.isFinite(value) || value < field.min || value > field.max ||
+          (field.step === 1 && !Number.isInteger(value))) {
+        throw new Error(`${field.label}: допустимо от ${field.min} до ${field.max}`);
+      }
+      return value;
+    }
+    if (field.type === 'select') {
+      const values = field.values || field.options.map((_, i) => i);
+      if (values.includes(raw)) return raw;
+      if (Number.isInteger(raw) && raw >= 0 && raw < values.length) return values[raw];
+      throw new Error(`${field.label}: выберите значение из списка`);
+    }
+    if (field.type === 'boolean') return raw === true;
+    if (field.type === 'harmonics') {
+      const values = String(raw).trim().split(/\s+/).map(Number);
+      if (values.length !== 3 || !values.every(v => Number.isFinite(v) && v >= 0 && v <= 1)) {
+        throw new Error('Гармоники: введите три числа от 0 до 1 через пробел');
+      }
+      return values;
+    }
+    if (field.type === 'bands') {
+      const lines = raw.trim().split(/\r?\n/).filter(line => line.trim());
+      if (!lines.length) return { mode: 'random' };
+      const bands = lines.map(line => line.trim().split(/\s+/).map(Number));
+      const limits = [[20, 20000], [1, 40], [0.5, 10]];
+      if (bands.length > 50 || bands.some(band => band.length !== 3 ||
+          !band.every((v, i) => Number.isFinite(v) && v >= limits[i][0] && v <= limits[i][1]))) {
+        throw new Error('Ручные полосы: до 50 строк по три числа (20–20000 Гц, 1–40 дБ, Q 0.5–10)');
+      }
+      return { mode: 'manual', frequencies: bands.map(b => b[0]), attenuations: bands.map(b => b[1]), widths: bands.map(b => b[2]) };
+    }
+    if (!String(raw).trim()) throw new Error(`${field.label}: введите текст`);
+    return String(raw);
+  }
+
   const DAILY_UPLOAD_KEY = 'vmu_daily_upload_v1';
   const DAILY_UPLOAD_LIMIT = 70; // VK's own per-account daily audio upload cap
 
@@ -626,6 +1102,7 @@
   const AUDIOFX_DEFAULTS = snapshotAudioFxSettings();
 
   loadSettings();
+  const audioProcReady = loadAudioProc();
   sendPreviewSwapConfig();
 
   // Seeds a "Базовый" preset with the factory defaults the first time the
@@ -722,7 +1199,7 @@
     document.documentElement.classList.toggle('vmu-theme-light', isLight);
     return isLight;
   }
-  console.log('[vmu] theme detected:', syncVmuTheme() ? 'light' : 'dark');
+  syncVmuTheme();
   const vkBaseRootEl = findVkBaseRoot();
   if (vkBaseRootEl) {
     new MutationObserver(syncVmuTheme).observe(vkBaseRootEl, { attributes: true, attributeFilter: ['class'] });
@@ -1494,68 +1971,6 @@
     return 'Q' + q.toFixed(2);
   }
 
-  // Custom cascading dropdown — replaces native <select> for Style/Oversampling
-  // so the option list can actually be themed (a native <select>'s popup is
-  // OS-chrome and can't be styled to match the panel's dark UI). Markup is a
-  // button (current label + chevron) followed by an absolutely-positioned
-  // option list, toggled via a couple of data-vmu-dd-* hooks so the same
-  // wiring works for any dropdown built with this markup.
-  function buildDropdownHtml(containerId, options, selectedIdx) {
-    return `
-      <div class="vmu-fx-dd" id="${containerId}">
-        <button type="button" class="vmu-fx-dd-btn" data-vmu-dd-btn>
-          <span data-vmu-dd-label>${escHtml(options[selectedIdx] ?? options[0])}</span>
-          ${ICON_DD_CHEVRON}
-        </button>
-        <div class="vmu-fx-dd-list" data-vmu-dd-list style="display:none">
-          ${options.map((label, i) => `<button type="button" class="vmu-fx-dd-item${i === selectedIdx ? ' active' : ''}" data-value="${i}">${escHtml(label)}</button>`).join('')}
-        </div>
-      </div>`;
-  }
-  // Wires open/close + selection for one dropdown built by buildDropdownHtml.
-  // onSelect(idx) fires when the user picks an option; the caller owns
-  // updating settings/posting state, this only owns the widget's own UI.
-  function initCustomDropdown(containerId, onSelect) {
-    const root = document.getElementById(containerId);
-    if (!root) return;
-    const btn = root.querySelector('[data-vmu-dd-btn]');
-    const label = root.querySelector('[data-vmu-dd-label]');
-    const list = root.querySelector('[data-vmu-dd-list]');
-    if (!btn || !list) return;
-    btn.addEventListener('click', e => {
-      e.stopPropagation();
-      const opening = list.style.display === 'none';
-      document.querySelectorAll('.vmu-fx-dd-list').forEach(l => {
-        l.style.display = 'none';
-        l.closest('.vmu-fx-dd')?.classList.remove('vmu-fx-dd-open');
-      });
-      if (opening) {
-        list.style.display = '';
-        root.classList.add('vmu-fx-dd-open');
-      }
-    });
-    list.addEventListener('click', e => {
-      const item = e.target.closest('.vmu-fx-dd-item');
-      if (!item) return;
-      const idx = parseInt(item.dataset.value, 10) || 0;
-      list.querySelectorAll('.vmu-fx-dd-item').forEach(el => el.classList.toggle('active', el === item));
-      if (label) label.textContent = item.textContent;
-      list.style.display = 'none';
-      root.classList.remove('vmu-fx-dd-open');
-      onSelect(idx);
-    });
-  }
-  // Updates a dropdown's displayed label/active option from outside — used
-  // by refreshAllAudioFxControls after a preset/A-B load changes the value
-  // from something other than the user clicking the dropdown itself.
-  function syncCustomDropdown(containerId, options, idx) {
-    const root = document.getElementById(containerId);
-    if (!root) return;
-    root.querySelectorAll('.vmu-fx-dd-item').forEach((el, i) => el.classList.toggle('active', i === idx));
-    const label = root.querySelector('[data-vmu-dd-label]');
-    if (label && options[idx] !== undefined) label.textContent = options[idx];
-  }
-
   // Themed stand-in for a native <select> in the extension's panels. A native
   // select's popup is OS chrome: in the dark theme its options inherit the
   // select's light text colour onto the popup's white background and become
@@ -1644,16 +2059,40 @@
       render('');
       document.body.appendChild(list);
 
-      const r = btn.getBoundingClientRect();
-      const width = Math.min(Math.max(r.width, 220), window.innerWidth - 16);
-      list.style.width = width + 'px';
-      list.style.left = Math.max(8, Math.min(r.left, window.innerWidth - width - 8)) + 'px';
-      const below = window.innerHeight - r.bottom - 12;
-      const above = r.top - 12;
-      const openUp = below < Math.min(list.scrollHeight, 200) && above > below;
-      list.style.maxHeight = Math.max(120, Math.min(340, openUp ? above : below)) + 'px';
-      if (openUp) list.style.bottom = (window.innerHeight - r.top + 4) + 'px';
-      else list.style.top = (r.bottom + 4) + 'px';
+      // Opening direction is chosen once; after that the list only follows its
+      // button. A scroll used to close it — and an attempt to scroll the list
+      // past its end (the wheel then scrolls the panel behind) closed it too.
+      let openUp = null;
+      const place = () => {
+        if (!list) return;
+        const r = btn.getBoundingClientRect();
+        // hidden (not closed) while the button is scrolled out of its box
+        let shown = r.height > 0 && r.bottom > 0 && r.top < window.innerHeight;
+        for (let a = wrap.parentElement; shown && a && a !== document.body; a = a.parentElement) {
+          if (!/(auto|scroll|hidden)/.test(getComputedStyle(a).overflowY)) continue;
+          const ar = a.getBoundingClientRect();
+          if (r.bottom <= ar.top + 2 || r.top >= ar.bottom - 2) shown = false;
+        }
+        list.style.visibility = shown ? '' : 'hidden';
+        const width = Math.min(Math.max(r.width, 220), window.innerWidth - 16);
+        list.style.width = width + 'px';
+        list.style.left = Math.max(8, Math.min(r.left, window.innerWidth - width - 8)) + 'px';
+        const below = window.innerHeight - r.bottom - 12;
+        const above = r.top - 12;
+        if (openUp === null) {
+          openUp = below < Math.min(list.scrollHeight, 200) && above > below;
+          list.style.maxHeight = Math.max(120, Math.min(340, openUp ? above : below)) + 'px';
+        }
+        if (openUp) { list.style.top = ''; list.style.bottom = (window.innerHeight - r.top + 4) + 'px'; }
+        else { list.style.bottom = ''; list.style.top = (r.bottom + 4) + 'px'; }
+      };
+      let placeQueued = false;
+      const queuePlace = () => {
+        if (placeQueued) return;
+        placeQueued = true;
+        requestAnimationFrame(() => { placeQueued = false; place(); });
+      };
+      place();
       wrap.classList.add('vmu-sel-open');
       paintHi(); // scroll the current option into view now that the list is laid out
 
@@ -1673,37 +2112,87 @@
 
       const onDown = e => { if (!list.contains(e.target) && !wrap.contains(e.target)) close(); };
       const onKey = e => { if (e.key === 'Escape') { e.stopPropagation(); close(); btn.focus(); } };
-      const onScroll = e => { if (!list.contains(e.target)) close(); };
+      const onScroll = e => { if (!list.contains(e.target)) queuePlace(); };
       // The panel can be closed (or VK can re-render it away) while the list is open.
       const gone = new MutationObserver(() => { if (!wrap.isConnected) close(); });
       document.addEventListener('pointerdown', onDown, true);
       document.addEventListener('keydown', onKey, true);
       window.addEventListener('scroll', onScroll, true);
-      window.addEventListener('resize', close);
+      window.addEventListener('resize', queuePlace);
       gone.observe(document.body, { childList: true, subtree: true });
       teardown = () => {
         document.removeEventListener('pointerdown', onDown, true);
         document.removeEventListener('keydown', onKey, true);
         window.removeEventListener('scroll', onScroll, true);
-        window.removeEventListener('resize', close);
+        window.removeEventListener('resize', queuePlace);
         gone.disconnect();
       };
     };
     btn.addEventListener('click', () => { if (list) close(); else open(); });
   }
 
+  // Panel layout, top to bottom:
+  //   head (drag handle, title, ×)
+  //   toolbar: preset picker · save · factory reset · A/B
+  //   save-preset form (hidden until «save»)
+  //   tabs: Эквалайзер · Компрессор · Лимитер · Метринг — a green dot marks
+  //         the stages that are switched on
+  //   body: cards in the settings window's style; each stage opens with a
+  //         card head carrying its own switch, the rest of the tab dims while
+  //         that stage is off; the chain order + input/output trim (they act
+  //         on the whole chain, whatever tab is open) sit in the last card.
+  // Every id the handlers below look up is unchanged.
   function buildAudioFxPanel() {
-    const limiterRow = (id, label, min, max, step, value, unit, help) => `
-      <div class="vmu-setting-row vmu-slider-row">
-        <div class="vmu-setting-info">
-          <span class="vmu-setting-label">${label}${help ? helpIcon(help) : ''}</span>
-        </div>
-        <div class="vmu-slider-wrap">
-          <input type="range" id="${id}" class="vmu-slider" min="${min}" max="${max}" step="${step}" value="${value}">
-          <span class="vmu-slider-value" id="${id}-val">${value}${unit}</span>
-          <button type="button" id="${id}-reset" class="vmu-slider-reset" title="Сбросить">↺</button>
-        </div>
+    // Local on purpose: ensureAudioFxUI() runs during the script's own start,
+    // above this point in the file, so a top-level const here would still be
+    // in its temporal dead zone and throw (it did: the whole script died).
+    const FX_ICO_RESET = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 2.64-6.36L3 8.3"/><path d="M3 3.5v4.8h4.8"/></svg>';
+    const FX_ICO_RESET_ALL = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 2.64-6.36L3 8.3"/><path d="M3 3.5v4.8h4.8"/></svg>';
+    const FX_ICO_SAVE = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4.5h11.5l3 3V18a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 18V6A1.5 1.5 0 0 1 6 4.5z"/><path d="M8 4.5v4h7v-4"/><rect x="7.5" y="13" width="9" height="6.5" rx="1"/></svg>';
+
+    const tgl = (id, on) => `<label class="vmu-toggle"><input type="checkbox" id="${id}"${on ? ' checked' : ''}><span class="vmu-toggle-track"></span></label>`;
+    const row = (label, ctl, o = {}) => `
+      <div class="vmu-fx-row${o.cls ? ' ' + o.cls : ''}">
+        <span class="vmu-fx-label">${label}</span>
+        <div class="vmu-fx-ctl">${ctl}</div>
       </div>`;
+    // native <select> + vmuEnhanceSelect (ensureAudioFxUI), like every other
+    // select of the extension: its list is a themed body-level popover
+    const sel = (id, label, options, idx) =>
+      `<select id="${id}" class="vmu-fx-select" aria-label="${label}">${options.map((o, i) =>
+        `<option value="${i}"${i === idx ? ' selected' : ''}>${escHtml(o)}</option>`).join('')}</select>`;
+    // label · slider · value · ↺ (the ↺ returns the value the slider had when
+    // the panel was built; it shows on hover only)
+    const slider = (id, label, min, max, step, value, shown, help, o = {}) => `
+      <div class="vmu-fx-row vmu-fx-row-slider"${o.id ? ` id="${o.id}"` : ''}${o.hidden ? ' style="display:none"' : ''}>
+        <span class="vmu-fx-label">${label}${help ? helpIcon(help) : ''}</span>
+        <input type="range" id="${id}" class="vmu-slider vmu-fx-range" min="${min}" max="${max}" step="${step}" value="${value}" aria-label="${label}">
+        <span class="vmu-fx-val" id="${id}-val">${shown}</span>
+        <button type="button" id="${id}-reset" class="vmu-fx-reset" data-vmu-tip="Сбросить" aria-label="Сбросить «${label}»">${FX_ICO_RESET}</button>
+      </div>`;
+    const card = (body, title, cls) => `<section class="vmu-fx-card${cls ? ' ' + cls : ''}">${title ?`<div class="vmu-fx-card-title">${title}</div>` : ''}${body}</section>`;
+    const stageHead = (name, help, sub, tools) => `
+      <div class="vmu-fx-card-head">
+        <div class="vmu-fx-card-info">
+          <span class="vmu-fx-card-name">${name}${helpIcon(help)}</span>
+          <span class="vmu-fx-card-sub">${sub}</span>
+        </div>
+        <div class="vmu-fx-card-tools">${tools}</div>
+      </div>`;
+    const meter = (label, help, fillId, valId, initial, tp) => `
+      <div class="vmu-fx-meter-row">
+        <span class="vmu-fx-meter-label">${label}${help ? helpIcon(help) : ''}</span>
+        <div class="vmu-audiofx-meter"><div class="vmu-audiofx-meter-fill${tp ? ' vmu-audiofx-meter-fill-tp' : ''}" id="${fillId}"></div></div>
+        <span class="vmu-fx-meter-val" id="${valId}">${initial}</span>
+      </div>`;
+    const stat = (id, label, help) => `
+      <div class="vmu-fx-stat">
+        <span class="vmu-fx-stat-label">${label}${helpIcon(help)}</span>
+        <span class="vmu-fx-stat-val" id="${id}">—</span>
+      </div>`;
+    const db = v => v + ' дБ';
+    const db1 = v => (Math.round(v * 10) / 10) + ' дБ';
+    const ms = v => v + ' мс';
 
     // step=0.1 (vs. the old 0.5) gives finer keyboard/native-drag resolution;
     // combined with the live numeric readout and the wheel/dblclick handlers
@@ -1720,8 +2209,92 @@
       </div>`).join('');
 
     const tab = settings.audioFxActiveTab || 'compressor';
-    const isTab = t => tab === t ? ' active' : '';
-    const pageDisplay = t => tab === t ? '' : ' style="display:none"';
+    const stageOn = { eq: settings.audioFxEqEnabled, compressor: settings.audioFxCompEnabled, limiter: settings.audioFxLimiterEnabled };
+    const fxTab = (id, title) =>
+      `<button type="button" role="tab" data-vmu-fxtab="${id}" class="${tab === id ? 'active' : ''}${stageOn[id] ? ' is-on' : ''}" aria-selected="${tab === id}">${title}</button>`;
+    const page = (id, body) =>
+      `<div class="vmu-audiofx-tabpage${id in stageOn ? ' vmu-fx-stage' : ''}${id in stageOn && !stageOn[id] ? ' is-off' : ''}${tab === id ? ' active' : ''}" id="vmu-fx-page-${id}" data-vmu-fxtab-page="${id}"${tab === id ? '' : ' style="display:none"'}>${body}</div>`;
+
+    const pageEq = card(`
+      ${stageHead('Эквалайзер', 'Включает/выключает 10-полосный параметрический эквалайзер. 10 полос, по умолчанию на стандартной ISO-сетке (31 Гц – 16 кГц), каждая ±12 дБ.',
+        '10 полос · ±12 дБ',
+        `<button type="button" id="vmu-fx-eq-reset" class="vmu-fx-ico-btn vmu-fx-ico-sm" data-vmu-tip="Сбросить все полосы" aria-label="Сбросить все полосы">${FX_ICO_RESET}</button>${tgl('vmu-fx-eq-enable', settings.audioFxEqEnabled)}`)}
+      <div class="vmu-fx-scope vmu-fx-scope-eq">
+        <canvas id="vmu-fx-eq-curve" class="vmu-audiofx-canvas vmu-eq-canvas-interactive"></canvas>
+      </div>
+      <div class="vmu-eq-bands-row">
+        <div class="vmu-eq-axis"><span>+12</span><span>+6</span><span>0</span><span>−6</span><span>−12</span></div>
+        <div class="vmu-eq-bands">
+          <div class="vmu-eq-zero-line"></div>
+          ${bands}
+        </div>
+      </div>
+      <div class="vmu-fx-hint">Точки на графике тянутся мышью: вверх-вниз — громкость, вбок — частота, колесо — ширина полосы. Числа под ползунками можно вписать вручную. Двойной клик — сброс полосы.</div>`);
+
+    const pageComp = card(`
+        ${stageHead('Компрессор', 'Включает/выключает стадию компрессии. При выключении сигнал проходит через это место в цепочке без изменений — лимитер и EQ остаются на своих местах в порядке цепочки.',
+          'Сглаживает разницу между тихим и громким', tgl('vmu-fx-comp-enable', settings.audioFxCompEnabled))}
+        <div class="vmu-fx-scope"><canvas id="vmu-fx-curve" class="vmu-audiofx-canvas"></canvas></div>
+        ${meter('Снижение усиления', 'Сколько дБ компрессор сейчас снимает с сигнала.', 'vmu-fx-meter-fill', 'vmu-fx-meter-val', '0.0 дБ')}`) +
+      card(`
+        ${slider('vmu-fx-threshold', 'Порог', -60, 0, 1, settings.audioFxThreshold, db(settings.audioFxThreshold), 'Уровень сигнала (в дБ), выше которого начинает работать компрессия. Чем ниже порог — тем больше материала попадает под сжатие.')}
+        ${slider('vmu-fx-ratio', 'Соотношение', 1, 20, 0.5, settings.audioFxRatio, settings.audioFxRatio + ':1', 'Степень сжатия сигнала выше порога. Например, 4:1 означает, что превышение порога на 4 дБ на входе станет превышением всего на 1 дБ на выходе.')}
+        ${slider('vmu-fx-knee', 'Колено', 0, 40, 1, settings.audioFxKnee, db(settings.audioFxKnee), 'Ширина плавного перехода вокруг порога (в дБ). 0 — жёсткое колено (компрессия включается резко ровно на пороге), больше — мягкий, постепенный переход в компрессию.')}
+        ${slider('vmu-fx-attack', 'Атака', 0, 100, 1, settings.audioFxAttack, ms(settings.audioFxAttack), 'Как быстро (в мс) компрессор реагирует на превышение порога и начинает снижать громкость.')}
+        ${slider('vmu-fx-release', 'Восстановление', 0, 1000, 5, settings.audioFxRelease, ms(settings.audioFxRelease), 'Как быстро (в мс) компрессор отпускает сигнал обратно после того, как уровень опустился ниже порога. Игнорируется, если включено «Авто-восстановление».')}`, 'Параметры') +
+      card(`
+        ${row(`Стиль${helpIcon('Характер компрессии — от мягкого и незаметного (Transparent) до жёсткого и предсказуемого (Safe). Меняет форму колена, тип детектора (пик/RMS) и подмес быстрого восстановления — сами слайдеры при этом не трогает. Allround — поведение по умолчанию.')}`,
+          sel('vmu-fx-style-dd', 'Стиль', AUDIOFX_STYLE_NAMES, settings.audioFxStyle))}
+        ${row(`Стерео${helpIcon('Связка — общее решение по громче́му из двух каналов (по умолчанию). Раздельно — независимое усиление на левом и правом канале. M-S — независимое усиление на средней (mid) и боковой (side) составляющей стерео-сигнала. Действует на обе динамические стадии.')}`,
+          `<div class="vmu-mode-switch" id="vmu-fx-procmode" role="tablist">
+            <button type="button" data-vmu-procmode="0" class="${settings.audioFxProcessingMode === 0 ? 'active' : ''}">Связка</button>
+            <button type="button" data-vmu-procmode="1" class="${settings.audioFxProcessingMode === 1 ? 'active' : ''}">Раздельно</button>
+            <button type="button" data-vmu-procmode="2" class="${settings.audioFxProcessingMode === 2 ? 'active' : ''}">M-S</button>
+          </div>`)}
+        ${row(`Авто-восстановление${helpIcon('Время восстановления подстраивается под материал в реальном времени: медленнее на плотном/громком звуке (чтобы не «пампировало»), быстрее на резком/перкуссивном (чтобы успевать восстанавливаться между ударами) — вместо фиксированного значения слайдера «Восстановление».')}`,
+          tgl('vmu-fx-autorelease', settings.audioFxAutoRelease))}
+        ${row(`Авто-гейн${helpIcon('Компенсирует громкость, которую забирает компрессор, чтобы сравнение вкл/выкл (A/B) было честным по громкости, а не просто «включено — значит громче». Приближение, не точный LUFS-матчинг.')}`,
+          `<span class="vmu-fx-pill" id="vmu-fx-autogain-val">0.0 дБ</span>${tgl('vmu-fx-autogain', settings.audioFxAutoGain)}`)}`, 'Поведение');
+
+    const pageLim = card(`
+        ${stageHead('Лимитер', 'Настоящий lookahead brick-wall лимитер с собственной огибающей: бесконечное соотношение к потолку, атака жёстко привязана к lookahead (5 мс — огибающая успевает опуститься до выхода транзиента из задержки). Финальный клэмп остаётся только страховкой от остаточных долей дБ, а не основным механизмом ограничения.',
+          'Не даёт сигналу подняться выше потолка', tgl('vmu-fx-limiter-enable', settings.audioFxLimiterEnabled))}
+        ${meter('Снижение усиления', 'Сколько дБ лимитер сейчас снимает с сигнала.', 'vmu-fx-limmeter-fill', 'vmu-fx-limmeter-val', '0.0 дБ')}
+        ${slider('vmu-fx-ceiling', 'Потолок', -20, 0, 0.1, settings.audioFxCeiling, db1(settings.audioFxCeiling), 'Максимальный уровень сигнала на выходе лимитера (в дБ) — сигнал не может превысить этот уровень.')}
+        ${slider('vmu-fx-ceilingr', 'Потолок R', -20, 0, 0.1, settings.audioFxCeilingR, db1(settings.audioFxCeilingR), 'Отдельный потолок для правого канала — учитывается только в режиме «Раздельно» на вкладке «Компрессор», когда каналы обрабатываются независимо.', { id: 'vmu-fx-ceilingr-row', hidden: settings.audioFxProcessingMode !== 1 })}
+        ${slider('vmu-fx-limrelease', 'Восстановление', 1, 1000, 1, settings.audioFxLimRelease, ms(settings.audioFxLimRelease), 'Как быстро (в мс) лимитер отпускает снижение громкости после того, как пиковый сигнал прошёл. Атака у лимитера фиксирована (5 мс, привязана к lookahead) и отдельно не настраивается.')}
+        ${slider('vmu-fx-limgain', 'Гейн', -24, 24, 0.5, settings.audioFxLimGain, db(settings.audioFxLimGain), 'Отдельный дожим сигнала прямо перед лимитером, независимо от общих Входа/Выхода цепочки. Потолок остаётся тем же — лимитер просто снимает больше или меньше. Классическая ручка «подать погорячее».')}`) +
+      card(`
+        ${row(`Истинный пик${helpIcon('Лимитирует по межсэмпловым перегрузам (inter-sample peaks), а не только по значениям самих сэмплов — важно для стриминга и вещания, где декодер может восстановить более высокий пик, чем виден в сэмплах.')}`,
+          tgl('vmu-fx-truepeak', settings.audioFxTruePeak))}
+        ${row(`Передискретизация${helpIcon('Кратность передискретизации для расчёта истинного пика (2×/4×/8×/16×) — настоящий полифазный FIR-банк, а не приближение. Выше — точнее, но чуть больше нагрузка на процессор. Учитывается только пока включён «Истинный пик».')}`,
+          sel('vmu-fx-oversampling-dd', 'Передискретизация', AUDIOFX_OVERSAMPLE_LABELS, settings.audioFxOversampling))}`, 'Истинный пик');
+
+    const pageMeter = card(`
+        ${stageHead('Метринг', 'Живые измерения текущего трека: история за последние 15 секунд, пиковые и интегральные показатели громкости (LUFS/LRA) по стандарту ITU-R BS.1770-4.',
+          'История за 15 с · ITU-R BS.1770-4',
+          `<button type="button" id="vmu-fx-lufs-reset" class="vmu-fx-ico-btn vmu-fx-ico-sm" data-vmu-tip="Сбросить накопленные значения" aria-label="Сбросить накопленные значения">${FX_ICO_RESET}</button>`)}
+        <div class="vmu-fx-scope"><canvas id="vmu-fx-history" class="vmu-audiofx-canvas vmu-audiofx-canvas-history"></canvas></div>
+        <div class="vmu-fx-legend">
+          <span><i style="background:rgba(150,180,255,0.85)"></i>Вход</span>
+          <span><i style="background:rgba(230,76,76,0.6)"></i>Снижение усиления</span>
+          <span><i style="background:#e6a63c"></i>Истинный пик</span>
+        </div>`) +
+      card(`
+        <div class="vmu-fx-stats">
+          ${stat('vmu-fx-lufs-m', 'Мгновенная', 'Momentary LUFS — громкость за последние 400 мс, самый быстрый из LUFS-показателей, следует за сиюминутными изменениями.')}
+          ${stat('vmu-fx-lufs-s', 'Кратковременная', 'Short-term LUFS — громкость за последние 3 секунды, сглаженный показатель, обычно используется как ориентир при сведении/мастеринге.')}
+          ${stat('vmu-fx-lufs-i', 'Интегральная', 'Integrated LUFS — средняя громкость за весь трек с момента открытия панели или сброса, с гейтингом тихих участков (ITU-R BS.1770-4). Стандарт для нормализации громкости на стриминговых сервисах.')}
+          ${stat('vmu-fx-lra', 'Диапазон', 'LRA (Loudness Range) в LU — разброс громкости трека: разница между тихими и громкими участками. Меньше — более ровный/сжатый по динамике трек, больше — более динамичный.')}
+        </div>
+        ${meter('Истинный пик', '', 'vmu-fx-tp-fill', 'vmu-fx-tp-val', '— дБTP', true)}
+        <div class="vmu-fx-hint">Пиковый метр работает, только когда на вкладке «Лимитер» включён «Истинный пик».</div>`, 'Громкость');
+
+    const chainCard = card(`
+      ${row(`Порядок${helpIcon('Порядок обработки сигнала — в каком порядке он проходит через эквалайзер, компрессор и лимитер. Например, поставьте лимитер первым, чтобы поймать пики ещё до эквализации, или эквалайзер последним, чтобы подчистить тембр после сжатия.')}`,
+        sel('vmu-fx-chain-dd', 'Порядок обработки', AUDIOFX_CHAIN_ORDER_LABELS, settings.audioFxChainOrder))}
+      ${slider('vmu-fx-input', 'Вход', -24, 24, 0.5, settings.audioFxInputGain, db(settings.audioFxInputGain), 'Гейн перед всей цепочкой обработки (EQ + компрессор + лимитер). Поднимите, если исходный сигнал слишком тихий, чтобы раскачать компрессор или лимитер.')}
+      ${slider('vmu-fx-output', 'Выход', -24, 24, 0.5, settings.audioFxOutputGain, db(settings.audioFxOutputGain), 'Гейн после всей цепочки обработки. Компенсирует громкость, которую сняли компрессор и лимитер, либо намеренно понижает финальный уровень.')}`, 'Цепочка — для всех вкладок', 'vmu-fx-card-chain');
 
     return `
       <div id="vmu-audiofx-panel" class="vmu-audiofx-panel">
@@ -1729,213 +2302,57 @@
           <span class="vmu-audiofx-title">Эквалайзер</span>
           <button type="button" id="vmu-audiofx-close" class="vmu-check-close" title="Закрыть">${ICON_CLOSE}</button>
         </div>
-        <div class="vmu-audiofx-presets-row">
-          <button type="button" id="vmu-fx-preset-toggle" class="vmu-audiofx-select vmu-fx-preset-toggle-btn">
-            <span id="vmu-fx-preset-current">${settings.audioFxCurrentPreset ? escHtml(settings.audioFxCurrentPreset) : '— пресет —'}</span>
+        <div class="vmu-fx-toolbar">
+          <button type="button" id="vmu-fx-preset-toggle" class="vmu-fx-preset-btn" aria-haspopup="listbox">
+            <span class="vmu-fx-preset-k">Пресет</span>
+            <span class="vmu-fx-preset-name" id="vmu-fx-preset-current">${settings.audioFxCurrentPreset ? escHtml(settings.audioFxCurrentPreset) : 'не выбран'}</span>
+            ${ICON_DD_CHEVRON}
           </button>
-          <button type="button" id="vmu-fx-preset-save" class="vmu-slider-reset" title="Сохранить текущие настройки как пресет">＋</button>
-          <button type="button" id="vmu-fx-reset-all" class="vmu-slider-reset" title="Сбросить всё на дефолт">⟲</button>
-          <div class="vmu-fx-ab-switch" id="vmu-fx-ab-switch" title="Быстрое A/B-сравнение двух наборов настроек">
+          <button type="button" id="vmu-fx-preset-save" class="vmu-fx-ico-btn" data-vmu-tip="Сохранить как пресет" aria-label="Сохранить как пресет">${FX_ICO_SAVE}</button>
+          <button type="button" id="vmu-fx-reset-all" class="vmu-fx-ico-btn" data-vmu-tip="Сбросить всё к заводским настройкам" aria-label="Сбросить всё к заводским настройкам">${FX_ICO_RESET_ALL}</button>
+          <div class="vmu-fx-ab-switch" id="vmu-fx-ab-switch" data-vmu-tip="A/B — два набора настроек для быстрого сравнения">
             <button type="button" data-vmu-ab="A" class="${settings.audioFxABActive === 'A' ? 'active' : ''}">A</button>
             <button type="button" data-vmu-ab="B" class="${settings.audioFxABActive === 'B' ? 'active' : ''}">B</button>
           </div>
         </div>
         <div id="vmu-fx-preset-browser" class="vmu-fx-preset-browser" style="display:none">
-          <input type="text" id="vmu-fx-preset-search" class="vmu-fx-preset-search" placeholder="Поиск по названию или тегу...">
+          <input type="text" id="vmu-fx-preset-search" class="vmu-fx-preset-search" placeholder="Поиск по названию или тегу…" spellcheck="false">
           <div id="vmu-fx-preset-cats" class="vmu-fx-preset-cats"></div>
           <div id="vmu-fx-preset-list" class="vmu-fx-preset-list"></div>
         </div>
         <div id="vmu-fx-preset-saveform" class="vmu-fx-preset-saveform" style="display:none">
-          <input type="text" id="vmu-fx-preset-name" class="vmu-fx-preset-input" placeholder="Название пресета">
-          <input type="text" id="vmu-fx-preset-category" class="vmu-fx-preset-input" placeholder="Категория" list="vmu-fx-preset-cat-list">
+          <div class="vmu-fx-card-title">Новый пресет</div>
+          <input type="text" id="vmu-fx-preset-name" class="vmu-fx-preset-input" placeholder="Название" spellcheck="false">
+          <div class="vmu-fx-preset-pair">
+            <input type="text" id="vmu-fx-preset-category" class="vmu-fx-preset-input" placeholder="Категория" list="vmu-fx-preset-cat-list">
+            <input type="text" id="vmu-fx-preset-tags" class="vmu-fx-preset-input" placeholder="Теги через запятую">
+          </div>
           <datalist id="vmu-fx-preset-cat-list"></datalist>
-          <input type="text" id="vmu-fx-preset-tags" class="vmu-fx-preset-input" placeholder="Теги через запятую">
           <div class="vmu-fx-preset-saveform-actions">
-            <button type="button" id="vmu-fx-preset-save-confirm" class="vmu-fx-preset-btn-primary">Сохранить</button>
-            <button type="button" id="vmu-fx-preset-save-cancel" class="vmu-fx-preset-btn-secondary">Отмена</button>
+            <button type="button" id="vmu-fx-preset-save-cancel" class="vmu-fx-btn">Отмена</button>
+            <button type="button" id="vmu-fx-preset-save-confirm" class="vmu-fx-btn vmu-fx-btn-primary">Сохранить</button>
           </div>
-        </div>
-        <div class="vmu-audiofx-section vmu-audiofx-chain-section">
-          <div class="vmu-setting-row">
-            <div class="vmu-setting-info">
-              <span class="vmu-setting-label">Цепочка${helpIcon('Порядок обработки сигнала — в каком порядке он проходит через эквалайзер, компрессор и лимитер. Например, поставьте лимитер первым, чтобы поймать пики ещё до эквализации, или эквалайзер последним, чтобы подчистить тембр после сжатия.')}</span>
-            </div>
-            ${buildDropdownHtml('vmu-fx-chain-dd', AUDIOFX_CHAIN_ORDER_LABELS, settings.audioFxChainOrder)}
-          </div>
-          ${limiterRow('vmu-fx-input', 'Вход', -24, 24, 0.5, settings.audioFxInputGain, ' дБ', 'Гейн перед всей цепочкой обработки (EQ + компрессор + лимитер). Поднимите, если исходный сигнал слишком тихий, чтобы раскачать компрессор или лимитер.')}
-          ${limiterRow('vmu-fx-output', 'Выход', -24, 24, 0.5, settings.audioFxOutputGain, ' дБ', 'Гейн после всей цепочки обработки. Компенсирует громкость, которую сняли компрессор и лимитер, либо намеренно понижает финальный уровень.')}
         </div>
         <div class="vmu-audiofx-tabs" id="vmu-audiofx-tabs" role="tablist">
-          <button type="button" data-vmu-fxtab="compressor" class="${isTab('compressor')}">Компрессор</button>
-          <button type="button" data-vmu-fxtab="limiter" class="${isTab('limiter')}">Лимитер</button>
-          <button type="button" data-vmu-fxtab="eq" class="${isTab('eq')}">EQ</button>
-          <button type="button" data-vmu-fxtab="metering" class="${isTab('metering')}">Метринг</button>
+          ${fxTab('eq', 'Эквалайзер')}${fxTab('compressor', 'Компрессор')}${fxTab('limiter', 'Лимитер')}${fxTab('metering', 'Метринг')}
         </div>
         <div class="vmu-audiofx-body">
-          <div class="vmu-audiofx-tabpage${isTab('compressor')}" data-vmu-fxtab-page="compressor"${pageDisplay('compressor')}>
-            <div class="vmu-audiofx-section">
-              <div class="vmu-setting-row">
-                <div class="vmu-setting-info">
-                  <span class="vmu-setting-label">Компрессор${helpIcon('Включает/выключает стадию компрессии. При выключении сигнал проходит через это место в цепочке без изменений — лимитер и EQ остаются на своих местах в порядке цепочки.')}</span>
-                </div>
-                <label class="vmu-toggle">
-                  <input type="checkbox" id="vmu-fx-comp-enable" ${settings.audioFxCompEnabled ? 'checked' : ''}>
-                  <span class="vmu-toggle-track"></span>
-                </label>
-              </div>
-              <div class="vmu-setting-row">
-                <div class="vmu-setting-info">
-                  <span class="vmu-setting-label">Стиль${helpIcon('Характер компрессии — от мягкого и незаметного (Transparent) до жёсткого и предсказуемого (Safe). Меняет форму колена, тип детектора (пик/RMS) и подмес быстрого восстановления — сами слайдеры ниже при этом не трогает. Allround — поведение по умолчанию.')}</span>
-                </div>
-                ${buildDropdownHtml('vmu-fx-style-dd', AUDIOFX_STYLE_NAMES, settings.audioFxStyle)}
-              </div>
-              <div class="vmu-setting-row">
-                <div class="vmu-setting-info">
-                  <span class="vmu-setting-label">Обработка стерео${helpIcon('Связка — общее решение по громче́му из двух каналов (по умолчанию). Раздельно — независимое усиление на левом и правом канале. M-S — независимое усиление на средней (mid) и боковой (side) составляющей стерео-сигнала. Действует на обе динамические стадии.')}</span>
-                </div>
-                <div class="vmu-mode-switch" id="vmu-fx-procmode" role="tablist">
-                  <button type="button" data-vmu-procmode="0" class="${settings.audioFxProcessingMode === 0 ? 'active' : ''}">Связка</button>
-                  <button type="button" data-vmu-procmode="1" class="${settings.audioFxProcessingMode === 1 ? 'active' : ''}">Раздельно</button>
-                  <button type="button" data-vmu-procmode="2" class="${settings.audioFxProcessingMode === 2 ? 'active' : ''}">M-S</button>
-                </div>
-              </div>
-              <div class="vmu-setting-row">
-                <div class="vmu-setting-info">
-                  <span class="vmu-setting-label">Авто-восстановление${helpIcon('Время восстановления подстраивается под материал в реальном времени: медленнее на плотном/громком звуке (чтобы не «пампировало»), быстрее на резком/перкуссивном (чтобы успевать восстанавливаться между ударами) — вместо фиксированного значения слайдера «Восстановление» ниже.')}</span>
-                </div>
-                <label class="vmu-toggle">
-                  <input type="checkbox" id="vmu-fx-autorelease" ${settings.audioFxAutoRelease ? 'checked' : ''}>
-                  <span class="vmu-toggle-track"></span>
-                </label>
-              </div>
-              <div class="vmu-setting-row">
-                <div class="vmu-setting-info">
-                  <span class="vmu-setting-label">Авто-гейн${helpIcon('Компенсирует громкость, которую забирает компрессор, чтобы сравнение вкл/выкл (A/B) было честным по громкости, а не просто «включено — значит громче». Приближение, не точный LUFS-матчинг.')}</span>
-                </div>
-                <span class="vmu-slider-value" id="vmu-fx-autogain-val" style="margin-right:8px">0.0 дБ</span>
-                <label class="vmu-toggle">
-                  <input type="checkbox" id="vmu-fx-autogain" ${settings.audioFxAutoGain ? 'checked' : ''}>
-                  <span class="vmu-toggle-track"></span>
-                </label>
-              </div>
-              <div class="vmu-audiofx-canvas-wrap">
-                <canvas id="vmu-fx-curve" class="vmu-audiofx-canvas"></canvas>
-              </div>
-              <div class="vmu-audiofx-meter-row">
-                <span class="vmu-audiofx-meter-label">Снижение усиления${helpIcon('Сколько дБ компрессор сейчас снимает с сигнала.')}</span>
-                <div class="vmu-audiofx-meter"><div class="vmu-audiofx-meter-fill" id="vmu-fx-meter-fill"></div></div>
-                <span class="vmu-audiofx-meter-val" id="vmu-fx-meter-val">0.0 дБ</span>
-              </div>
-              ${limiterRow('vmu-fx-threshold', 'Порог', -60, 0, 1, settings.audioFxThreshold, ' дБ', 'Уровень сигнала (в дБ), выше которого начинает работать компрессия. Чем ниже порог — тем больше материала попадает под сжатие.')}
-              ${limiterRow('vmu-fx-ratio', 'Соотношение', 1, 20, 0.5, settings.audioFxRatio, ':1', 'Степень сжатия сигнала выше порога. Например, 4:1 означает, что превышение порога на 4 дБ на входе станет превышением всего на 1 дБ на выходе.')}
-              ${limiterRow('vmu-fx-knee', 'Колено', 0, 40, 1, settings.audioFxKnee, ' дБ', 'Ширина плавного перехода вокруг порога (в дБ). 0 — жёсткое колено (компрессия включается резко ровно на пороге), больше — мягкий, постепенный переход в компрессию.')}
-              ${limiterRow('vmu-fx-attack', 'Атака', 0, 100, 1, settings.audioFxAttack, ' мс', 'Как быстро (в мс) компрессор реагирует на превышение порога и начинает снижать громкость.')}
-              ${limiterRow('vmu-fx-release', 'Восстановление', 0, 1000, 5, settings.audioFxRelease, ' мс', 'Как быстро (в мс) компрессор отпускает сигнал обратно после того, как уровень опустился ниже порога. Игнорируется, если включено «Авто-восстановление» выше.')}
-            </div>
-          </div>
-          <div class="vmu-audiofx-tabpage${isTab('limiter')}" data-vmu-fxtab-page="limiter"${pageDisplay('limiter')}>
-            <div class="vmu-audiofx-section">
-              <div class="vmu-setting-row">
-                <div class="vmu-setting-info">
-                  <span class="vmu-setting-label">Лимитер${helpIcon('Настоящий lookahead brick-wall лимитер с собственной огибающей: бесконечное соотношение к потолку, атака жёстко привязана к lookahead (5 мс — огибающая успевает опуститься до выхода транзиента из задержки). Финальный клэмп остаётся только страховкой от остаточных долей дБ, а не основным механизмом ограничения.')}</span>
-                </div>
-                <label class="vmu-toggle">
-                  <input type="checkbox" id="vmu-fx-limiter-enable" ${settings.audioFxLimiterEnabled ? 'checked' : ''}>
-                  <span class="vmu-toggle-track"></span>
-                </label>
-              </div>
-              ${limiterRow('vmu-fx-limgain', 'Гейн', -24, 24, 0.5, settings.audioFxLimGain, ' дБ', 'Отдельный дожим сигнала прямо перед лимитером, независимо от общих Входа/Выхода цепочки (вкладка сверху). Потолок остаётся тем же — лимитер просто снимает больше или меньше. Классическая ручка «подать погорячее».')}
-              <div class="vmu-setting-row">
-                <div class="vmu-setting-info">
-                  <span class="vmu-setting-label">Истинный пик${helpIcon('Лимитирует по межсэмпловым перегрузам (inter-sample peaks), а не только по значениям самих сэмплов — важно для стриминга и вещания, где декодер может восстановить более высокий пик, чем виден в сэмплах на этой дорожке.')}</span>
-                </div>
-                <label class="vmu-toggle">
-                  <input type="checkbox" id="vmu-fx-truepeak" ${settings.audioFxTruePeak ? 'checked' : ''}>
-                  <span class="vmu-toggle-track"></span>
-                </label>
-              </div>
-              <div class="vmu-setting-row">
-                <div class="vmu-setting-info">
-                  <span class="vmu-setting-label">Передискретизация${helpIcon('Кратность передискретизации для расчёта истинного пика (2×/4×/8×/16×) — настоящий полифазный FIR-банк, а не приближение. Выше — точнее, но чуть больше нагрузка на процессор. Учитывается только пока включён «Истинный пик».')}</span>
-                </div>
-                ${buildDropdownHtml('vmu-fx-oversampling-dd', AUDIOFX_OVERSAMPLE_LABELS, settings.audioFxOversampling)}
-              </div>
-              <div class="vmu-audiofx-meter-row">
-                <span class="vmu-audiofx-meter-label">Снижение усиления${helpIcon('Сколько дБ лимитер сейчас снимает с сигнала.')}</span>
-                <div class="vmu-audiofx-meter"><div class="vmu-audiofx-meter-fill" id="vmu-fx-limmeter-fill"></div></div>
-                <span class="vmu-audiofx-meter-val" id="vmu-fx-limmeter-val">0.0 дБ</span>
-              </div>
-              ${limiterRow('vmu-fx-ceiling', 'Потолок', -20, 0, 0.1, settings.audioFxCeiling, ' дБ', 'Максимальный уровень сигнала на выходе лимитера (в дБ) — сигнал не может превысить этот уровень.')}
-              <div class="vmu-setting-row vmu-slider-row" id="vmu-fx-ceilingr-row" style="${settings.audioFxProcessingMode === 1 ? '' : 'display:none'}">
-                <div class="vmu-setting-info">
-                  <span class="vmu-setting-label">Потолок R${helpIcon('Отдельный потолок для правого канала — учитывается только в режиме «Раздельно» на вкладке «Компрессор», когда каналы обрабатываются независимо.')}</span>
-                </div>
-                <div class="vmu-slider-wrap">
-                  <input type="range" id="vmu-fx-ceilingr" class="vmu-slider" min="-20" max="0" step="0.1" value="${settings.audioFxCeilingR}">
-                  <span class="vmu-slider-value" id="vmu-fx-ceilingr-val">${Math.round(settings.audioFxCeilingR * 10) / 10} дБ</span>
-                  <button type="button" id="vmu-fx-ceilingr-reset" class="vmu-slider-reset" title="Сбросить">↺</button>
-                </div>
-              </div>
-              ${limiterRow('vmu-fx-limrelease', 'Восстановление', 1, 1000, 1, settings.audioFxLimRelease, ' мс', 'Как быстро (в мс) лимитер отпускает снижение громкости после того, как пиковый сигнал прошёл. Атака у лимитера фиксирована (5 мс, привязана к lookahead) и отдельно не настраивается.')}
-            </div>
-          </div>
-          <div class="vmu-audiofx-tabpage${isTab('eq')}" data-vmu-fxtab-page="eq"${pageDisplay('eq')}>
-            <div class="vmu-audiofx-section">
-              <div class="vmu-setting-row">
-                <div class="vmu-setting-info">
-                  <span class="vmu-setting-label">Эквалайзер${helpIcon('Включает/выключает 10-полосный параметрический эквалайзер.')}</span>
-                </div>
-                <label class="vmu-toggle">
-                  <input type="checkbox" id="vmu-fx-eq-enable" ${settings.audioFxEqEnabled ? 'checked' : ''}>
-                  <span class="vmu-toggle-track"></span>
-                </label>
-              </div>
-              <div class="vmu-audiofx-canvas-wrap">
-                <canvas id="vmu-fx-eq-curve" class="vmu-audiofx-canvas vmu-eq-canvas-interactive"></canvas>
-              </div>
-              <div class="vmu-audiofx-section-title">
-                <span>Полосы${helpIcon('10 полос, по умолчанию на стандартной ISO-сетке (31 Гц – 16 кГц), каждая ±12 дБ. Точки на графике выше можно тащить прямо мышью: вертикально — громкость полосы, горизонтально — её частота. Колесо мыши на точке графика — ширина полосы (Shift — мельче шаг); колесо на полосе ниже — громкость (шаг 0.5 дБ, Shift — 0.1 дБ). Двойной клик по точке или полосе — сброс.')}</span>
-                <button type="button" id="vmu-fx-eq-reset" class="vmu-slider-reset" title="Сбросить все полосы">↺</button>
-              </div>
-              <div class="vmu-eq-bands-row">
-                <div class="vmu-eq-axis">
-                  <span>+12</span><span>+6</span><span>0</span><span>−6</span><span>−12</span>
-                </div>
-                <div class="vmu-eq-bands">
-                  <div class="vmu-eq-zero-line"></div>
-                  ${bands}
-                </div>
-              </div>
-            </div>
-          </div>
-          <div class="vmu-audiofx-tabpage${isTab('metering')}" data-vmu-fxtab-page="metering"${pageDisplay('metering')}>
-            <div class="vmu-audiofx-section">
-              <div class="vmu-audiofx-section-title">
-                <span>Метринг${helpIcon('Живые измерения текущего трека: история за последние 15 секунд, пиковые и интегральные показатели громкости (LUFS/LRA) по стандарту ITU-R BS.1770-4.')}</span>
-                <button type="button" id="vmu-fx-lufs-reset" class="vmu-slider-reset" title="Сбросить накопленные значения">↺</button>
-              </div>
-              <div class="vmu-audiofx-canvas-wrap">
-                <canvas id="vmu-fx-history" class="vmu-audiofx-canvas vmu-audiofx-canvas-history"></canvas>
-              </div>
-              <div class="vmu-fx-history-legend">
-                <span><i class="vmu-fx-legend-dot" style="background:rgba(150,180,255,0.85)"></i>Вход</span>
-                <span><i class="vmu-fx-legend-dot" style="background:rgba(230,76,76,0.6)"></i>Снижение усиления</span>
-                <span><i class="vmu-fx-legend-dot" style="background:#e6a63c"></i>Истинный пик</span>
-              </div>
-              <div class="vmu-audiofx-meter-row">
-                <span class="vmu-audiofx-meter-label">Истинный пик</span>
-                <div class="vmu-audiofx-meter"><div class="vmu-audiofx-meter-fill vmu-audiofx-meter-fill-tp" id="vmu-fx-tp-fill"></div></div>
-                <span class="vmu-audiofx-meter-val" id="vmu-fx-tp-val">— дБTP</span>
-              </div>
-              <div class="vmu-setting-row"><div class="vmu-setting-info"><span class="vmu-setting-label">Мгновенная${helpIcon('Momentary LUFS — громкость за последние 400 мс, самый быстрый из LUFS-показателей, следует за сиюминутными изменениями.')}</span></div><span class="vmu-slider-value" id="vmu-fx-lufs-m">—</span></div>
-              <div class="vmu-setting-row"><div class="vmu-setting-info"><span class="vmu-setting-label">Кратковременная${helpIcon('Short-term LUFS — громкость за последние 3 секунды, сглаженный показатель, обычно используется как ориентир при сведении/мастеринге.')}</span></div><span class="vmu-slider-value" id="vmu-fx-lufs-s">—</span></div>
-              <div class="vmu-setting-row"><div class="vmu-setting-info"><span class="vmu-setting-label">Интегральная${helpIcon('Integrated LUFS — средняя громкость за весь трек с момента открытия панели или сброса, с гейтингом тихих участков (ITU-R BS.1770-4). Стандарт для нормализации громкости на стриминговых сервисах.')}</span></div><span class="vmu-slider-value" id="vmu-fx-lufs-i">—</span></div>
-              <div class="vmu-setting-row"><div class="vmu-setting-info"><span class="vmu-setting-label">Диапазон громкости${helpIcon('LRA (Loudness Range) в LU — разброс громкости трека: разница между тихими и громкими участками. Меньше — более ровный/сжатый по динамике трек, больше — более динамичный.')}</span></div><span class="vmu-slider-value" id="vmu-fx-lra">—</span></div>
-              <span class="vmu-setting-hint">Требует включённого «Истинный пик» на вкладке «Лимитер» для показаний true-peak метра.</span>
-            </div>
-          </div>
+          ${page('eq', pageEq)}
+          ${page('compressor', pageComp)}
+          ${page('limiter', pageLim)}
+          ${page('metering', pageMeter)}
+          ${chainCard}
         </div>
       </div>`;
+  }
+
+  // Green dot on the tab of each stage that is on; the stage's tab dims while off.
+  function syncAudioFxStages() {
+    const on = { eq: settings.audioFxEqEnabled, compressor: settings.audioFxCompEnabled, limiter: settings.audioFxLimiterEnabled };
+    for (const [id, v] of Object.entries(on)) {
+      document.querySelector(`#vmu-audiofx-tabs [data-vmu-fxtab="${id}"]`)?.classList.toggle('is-on', !!v);
+      document.getElementById('vmu-fx-page-' + id)?.classList.toggle('is-off', !v);
+    }
   }
 
   // Re-syncs every control's displayed value from `settings` — needed after
@@ -1951,9 +2368,12 @@
     setChecked('vmu-fx-truepeak', settings.audioFxTruePeak);
     setChecked('vmu-fx-autogain', settings.audioFxAutoGain);
 
-    syncCustomDropdown('vmu-fx-style-dd', AUDIOFX_STYLE_NAMES, settings.audioFxStyle);
-    syncCustomDropdown('vmu-fx-oversampling-dd', AUDIOFX_OVERSAMPLE_LABELS, settings.audioFxOversampling);
-    syncCustomDropdown('vmu-fx-chain-dd', AUDIOFX_CHAIN_ORDER_LABELS, settings.audioFxChainOrder);
+    // vmuEnhanceSelect keeps each button label in step with selectedIndex
+    const setSelect = (id, idx) => { const el = document.getElementById(id); if (el) el.selectedIndex = idx; };
+    setSelect('vmu-fx-style-dd', settings.audioFxStyle);
+    setSelect('vmu-fx-oversampling-dd', settings.audioFxOversampling);
+    setSelect('vmu-fx-chain-dd', settings.audioFxChainOrder);
+    syncAudioFxStages();
 
     const procSwitch = document.getElementById('vmu-fx-procmode');
     if (procSwitch) {
@@ -1971,7 +2391,7 @@
       });
     }
     const presetCurrent = document.getElementById('vmu-fx-preset-current');
-    if (presetCurrent) presetCurrent.textContent = settings.audioFxCurrentPreset || '— пресет —';
+    if (presetCurrent) presetCurrent.textContent = settings.audioFxCurrentPreset || 'не выбран';
 
     const sliderFields = [
       ['vmu-fx-threshold', 'audioFxThreshold', v => v + ' дБ'],
@@ -2032,8 +2452,25 @@
   // scrolled. Reuses VK's own button classes so it matches size/hover/
   // spacing without custom CSS; only inserted where missing, same
   // idempotent-on-rerender idiom as injectToolbarSettingsButtons.
+  //
+  // Found by the button's own accessible name inside each player block, not only
+  // by the restored data-testid: when VK re-renders the right-hand button group
+  // (it does while the page scrolls with the pinned bar), the new «Транслировать»
+  // button has no id, and vmuStampPlayerBlocks skipped blocks whose transport was
+  // already stamped — so the equalizer button vanished until the whole block was
+  // rebuilt. It also runs straight off the mutation watcher now, not 250 ms later.
+  function audioFxAnchors() {
+    const out = new Set(document.querySelectorAll('[data-testid="ToggleCurrentTargets"]'));
+    for (const pb of document.querySelectorAll('[data-testid="AudioPage_PlayerBlock"]')) {
+      if (vmuInOverlay(pb) || pb.querySelector('[data-testid="ToggleCurrentTargets"]')) continue;
+      for (const b of pb.querySelectorAll('button')) {
+        if (/^Транслировать/i.test(b.getAttribute('aria-label') || '')) { vmuStamp(b, 'ToggleCurrentTargets'); out.add(b); break; }
+      }
+    }
+    return out;
+  }
   function injectAudioFxIntoPlayerBar() {
-    document.querySelectorAll('[data-testid="ToggleCurrentTargets"]').forEach(anchor => {
+    audioFxAnchors().forEach(anchor => {
       if (!anchor.parentElement) return;
       const prev = anchor.previousElementSibling;
       if (prev && prev.classList.contains('vmu-audiofx-btn')) return;
@@ -2074,7 +2511,7 @@
         settings.audioFxCurrentPreset = null;
         saveSettings();
         const cur = document.getElementById('vmu-fx-preset-current');
-        if (cur) cur.textContent = '— пресет —';
+        if (cur) cur.textContent = 'не выбран';
       }
       renderPresetList();
     }
@@ -2093,7 +2530,7 @@
       refreshAllAudioFxControls();
       postAudioFxState();
       const cur = document.getElementById('vmu-fx-preset-current');
-      if (cur) cur.textContent = '— пресет —';
+      if (cur) cur.textContent = 'не выбран';
     }
     const resetAllBtn = document.getElementById('vmu-fx-reset-all');
     if (resetAllBtn) {
@@ -2169,6 +2606,7 @@
       const closePresetBrowser = () => {
         if (presetBrowser.style.display === 'none') return;
         presetBrowser.style.display = 'none';
+        presetToggle.classList.remove('is-open');
         teardownPresetBrowser?.();
         teardownPresetBrowser = null;
       };
@@ -2176,6 +2614,7 @@
         if (presetSaveForm) presetSaveForm.style.display = 'none';
         renderPresetList();
         presetBrowser.style.display = '';
+        presetToggle.classList.add('is-open');
         positionPresetBrowser();
         const onDown = e => { if (!presetBrowser.contains(e.target) && !presetToggle.contains(e.target)) closePresetBrowser(); };
         const onKey = e => { if (e.key === 'Escape') closePresetBrowser(); };
@@ -2225,7 +2664,7 @@
     const presetSaveBtn = document.getElementById('vmu-fx-preset-save');
     if (presetSaveBtn && presetSaveForm) {
       presetSaveBtn.addEventListener('click', () => {
-        if (presetBrowser) presetBrowser.style.display = 'none';
+        closePresetBrowserFn?.();
         presetSaveForm.style.display = presetSaveForm.style.display === 'none' ? '' : 'none';
         const nameInput = document.getElementById('vmu-fx-preset-name');
         if (presetSaveForm.style.display !== 'none' && nameInput) nameInput.focus();
@@ -2300,6 +2739,9 @@
           page.classList.toggle('active', active);
           page.style.display = active ? '' : 'none';
         });
+        // the new tab opens from its top, not wherever the last one was scrolled
+        const fxBody = document.querySelector('#vmu-audiofx-panel .vmu-audiofx-body');
+        if (fxBody) fxBody.scrollTop = 0;
         // Gates the worklet's K-weighting/LUFS accumulation — only costs CPU
         // while this tab is actually the one open.
         window.postMessage({ type: 'VMU_AUDIOFX_METERING_ACTIVE', active: tabName === 'metering' }, '*');
@@ -2319,76 +2761,43 @@
       });
     }
 
-    const limiterEnableToggle = document.getElementById('vmu-fx-limiter-enable');
-    if (limiterEnableToggle) {
-      limiterEnableToggle.addEventListener('change', () => {
-        settings.audioFxLimiterEnabled = limiterEnableToggle.checked;
+    // stage switches; the tab dot and the dimming follow them
+    const bindStage = (id, key) => {
+      const el = document.getElementById(id);
+      el?.addEventListener('change', () => {
+        settings[key] = el.checked;
+        saveSettings();
+        postAudioFxState();
+        syncAudioFxStages();
+      });
+    };
+    bindStage('vmu-fx-limiter-enable', 'audioFxLimiterEnabled');
+    bindStage('vmu-fx-comp-enable', 'audioFxCompEnabled');
+    bindStage('vmu-fx-eq-enable', 'audioFxEqEnabled');
+
+    const bindFlag = (id, key) => {
+      const el = document.getElementById(id);
+      el?.addEventListener('change', () => {
+        settings[key] = el.checked;
         saveSettings();
         postAudioFxState();
       });
-    }
-    const compEnableToggle = document.getElementById('vmu-fx-comp-enable');
-    if (compEnableToggle) {
-      compEnableToggle.addEventListener('change', () => {
-        settings.audioFxCompEnabled = compEnableToggle.checked;
+    };
+    bindFlag('vmu-fx-autorelease', 'audioFxAutoRelease');
+    bindFlag('vmu-fx-truepeak', 'audioFxTruePeak');
+
+    // the three selects (themed by vmuEnhanceSelect in ensureAudioFxUI)
+    const bindSelect = (id, key) => {
+      const el = document.getElementById(id);
+      el?.addEventListener('change', () => {
+        settings[key] = el.selectedIndex;
         saveSettings();
         postAudioFxState();
       });
-    }
-    const eqEnableToggle = document.getElementById('vmu-fx-eq-enable');
-    if (eqEnableToggle) {
-      eqEnableToggle.addEventListener('change', () => {
-        settings.audioFxEqEnabled = eqEnableToggle.checked;
-        saveSettings();
-        postAudioFxState();
-      });
-    }
-
-    initCustomDropdown('vmu-fx-style-dd', idx => {
-      settings.audioFxStyle = idx;
-      saveSettings();
-      postAudioFxState();
-    });
-
-    const autoReleaseToggle = document.getElementById('vmu-fx-autorelease');
-    if (autoReleaseToggle) {
-      autoReleaseToggle.addEventListener('change', () => {
-        settings.audioFxAutoRelease = autoReleaseToggle.checked;
-        saveSettings();
-        postAudioFxState();
-      });
-    }
-
-    const truePeakToggle = document.getElementById('vmu-fx-truepeak');
-    if (truePeakToggle) {
-      truePeakToggle.addEventListener('change', () => {
-        settings.audioFxTruePeak = truePeakToggle.checked;
-        saveSettings();
-        postAudioFxState();
-      });
-    }
-
-    initCustomDropdown('vmu-fx-oversampling-dd', idx => {
-      settings.audioFxOversampling = idx;
-      saveSettings();
-      postAudioFxState();
-    });
-
-    initCustomDropdown('vmu-fx-chain-dd', idx => {
-      settings.audioFxChainOrder = idx;
-      saveSettings();
-      postAudioFxState();
-    });
-
-    // Any custom dropdown left open closes on an outside click, matching
-    // native <select> behavior.
-    document.addEventListener('click', e => {
-      if (e.target.closest('.vmu-fx-dd')) return;
-      document.querySelectorAll('.vmu-fx-dd-list').forEach(l => {
-        l.style.display = 'none';
-        l.closest('.vmu-fx-dd')?.classList.remove('vmu-fx-dd-open');
-      });
-    });
+    };
+    bindSelect('vmu-fx-style-dd', 'audioFxStyle');
+    bindSelect('vmu-fx-oversampling-dd', 'audioFxOversampling');
+    bindSelect('vmu-fx-chain-dd', 'audioFxChainOrder');
 
     const procModeSwitch = document.getElementById('vmu-fx-procmode');
     if (procModeSwitch) {
@@ -2546,7 +2955,9 @@
     if (!document.getElementById('vmu-audiofx-panel')) {
       const wrap = document.createElement('div');
       wrap.innerHTML = buildAudioFxPanel();
-      document.body.appendChild(wrap.firstElementChild);
+      const panel = wrap.firstElementChild;
+      document.body.appendChild(panel);
+      panel.querySelectorAll('select.vmu-fx-select').forEach(s => vmuEnhanceSelect(s, { search: false }));
       attachAudioFxHandlers();
       makePanelDraggable(document.getElementById('vmu-audiofx-panel'), document.querySelector('.vmu-audiofx-head'));
     }
@@ -3372,9 +3783,7 @@
     const TITLE_SEL = '[data-testid="MusicPlaylistItem_Title"]';
 
     await waitForElement('[data-testid="AudioCatalogTextLinkAction"], ' + CELL_SEL, 10000);
-    const ownerHeader = document.querySelector('[data-testid="AudioCatalog_BlockMusicOwner"]');
-    const count = ownerHeader?.textContent.match(/([\d\s\u00a0]+)\s*плейлист(?:ов|а)?(?![а-яё])/i)?.[1];
-    const expected = count == null ? null : Number(count.replace(/\s/g, ''));
+    const expected = getPagePlaylistCount();
     const owner = getVkUserId();
     const showAll = findSectionShowAll('Плейлисты');
     if (showAll) {
@@ -3594,6 +4003,13 @@
     return Number.isFinite(n) ? n : null;
   }
 
+  // То же для «M плейлистов» из шапки владельца.
+  function getPagePlaylistCount() {
+    const text = document.querySelector('[data-testid="AudioCatalog_BlockMusicOwner"]')?.textContent || '';
+    const count = text.match(/([\d\s]+)\s*плейлист(?:ов|а)?(?![а-яё])/i)?.[1];
+    return count == null ? null : Number(count.replace(/\s/g, ''));
+  }
+
   // Polls until the page's track count rises by `expected` (or times out).
   // Returns however many net new tracks actually showed up — 0 if none did,
   // which callers treat as "upload didn't really go through, don't create a
@@ -3651,24 +4067,32 @@
     if (!chrome.runtime?.id) throw new Error('extension_context_invalidated');
   }
 
-  async function scanAutoPlaylistDuplicates(ownerId) {
+  // Весь каталог плейлистов читает отдельная вкладка (тот же читатель, что у
+  // «Массовых операций»): свёрнутое окно догружало только первые 20, а запасной
+  // список через API с VPN не приходит. Открытая страница при этом не меняется.
+  // Вкладка выводится на экран и потом возвращает прежнюю: в фоне Chrome придерживает
+  // таймеры, и сотни плейлистов читались бы несколько минут.
+  async function readOwnerPlaylistCatalog(ownerId, onProgress) {
     requireAutoPlaylistContext();
-    return new Promise((resolve, reject) => {
-      try {
-        chrome.runtime.sendMessage({ type: 'VKD_SCAN_PLAYLISTS', url: `${location.origin}/audios${ownerId}` }, res => {
-          const error = chrome.runtime?.lastError?.message;
-          if (!chrome.runtime?.id || /context invalidated/i.test(error || '')) {
-            reject(new Error('extension_context_invalidated'));
-          } else if (error || !res?.ok) {
-            reject(new Error(error || res?.error || 'Не удалось получить список плейлистов'));
-          } else {
-            resolve({ playlists: res.playlists || [], complete: res.complete === true });
-          }
-        });
-      } catch (err) {
-        reject(new Error(/context invalidated/i.test(err.message) ? 'extension_context_invalidated' : err.message));
-      }
-    });
+    // Свёрнутое или перекрытое окно всё равно читает медленно, поэтому обрываем
+    // только тишину, а не долгую работу.
+    const silence = new AbortController();
+    let timer;
+    const expectMore = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => silence.abort(new Error('ВК перестал присылать плейлисты.')), 90000);
+    };
+    expectMore();
+    try {
+      const result = await readBulkDom({ kind: 'catalog', ownerId: String(ownerId), expected: null, activate: true },
+        silence.signal, (read, total) => { expectMore(); onProgress?.(read, total); });
+      return { playlists: result.items, complete: result.expected != null && result.items.length >= result.expected };
+    } catch (err) {
+      if (/context invalidated/i.test(err.message)) throw new Error('extension_context_invalidated');
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   function matchAutoPlaylist(playlists, ownerId, { title, album, year }) {
@@ -3692,12 +4116,12 @@
     throw new Error('playlist_album_ambiguous');
   }
 
-  async function findAutoPlaylistMatch(ownerId, release) {
+  async function findAutoPlaylistMatch(ownerId, release, onProgress) {
     const mounted = plmakeMountedPlaylists();
     const visibleMatch = matchAutoPlaylist(mounted, ownerId, release);
     if (visibleMatch) return visibleMatch;
 
-    const scanned = await scanAutoPlaylistDuplicates(ownerId).catch(error => {
+    const scanned = await readOwnerPlaylistCatalog(ownerId, onProgress).catch(error => {
       if (error.message === 'extension_context_invalidated') throw error;
       console.warn('[VMU] Не удалось прочитать каталог в фоне:', error.message);
       return null;
@@ -3705,8 +4129,8 @@
     const found = matchAutoPlaylist([...mounted, ...(scanned?.playlists || [])], ownerId, release);
     if (found) return found;
     if (scanned?.complete) return null;
-    // The catalog may stop lazy-loading in a minimized window. Check the
-    // owner's paginated playlist list before treating that scan as final.
+    // The page reader can still fall short. Check the owner's paginated
+    // playlist list before treating that scan as final.
     const listed = await pageCall('VKD_PLAYLIST_ORDER_LIST', 'VKD_PLAYLIST_ORDER_LIST_DONE', {
       ownerId, reqId: crypto.randomUUID(),
     }, 15000, 'reqId').catch(() => null);
@@ -3720,8 +4144,8 @@
   // shareable URL (vk.ru/music/playlist/<ownerId>_<playlistId>) in a hidden
   // background window and reading the rendered DOM there (scanPlaylistTracksInHiddenTab
   // in background.js -> scanPlaylistTracksOnPage above) — same trick and same
-  // reliability reasoning as scanAllOwnerPlaylists/scanPlaylistsInHiddenTab
-  // just below use for the duplicate-playlist title scan: VK's internal API
+  // reliability reasoning as scanAllOwnerPlaylists/scanPlaylistsInHiddenTab:
+  // VK's internal API
   // client route was tried for this once already (audio.getPlaylists, then
   // later the reorder feature's audio.get) and both needed a hand-parsed
   // token/live client state — fine for an interactive feature run from the
@@ -3944,7 +4368,9 @@
 
       if (settings.dupPlaylistCheck || settings.autoAddToExistingPlaylist) {
         showProgressToast('Проверяем на дубликаты…', { id: 'vmu-autoplaylist' });
-        const match = await findAutoPlaylistMatch(ownerId, { title, album, year });
+        const match = await findAutoPlaylistMatch(ownerId, { title, album, year }, (read, total) => {
+          showProgressToast(`Проверяем на дубликаты… ${read}${total ? ' из ' + total : ''}`, { id: 'vmu-autoplaylist' });
+        });
         if (match && settings.autoAddToExistingPlaylist) {
           const playlistName = '«' + match.title + '»';
           showProgressToast('Добавляем в ' + playlistName + '…', { id: 'vmu-autoplaylist' });
@@ -4810,8 +5236,8 @@
     y: 530,
   };
 
-  // Small reusable "label + slider + live readout + reset" row — identical
-  // markup/classes to buildAudioFxPanel's limiterRow, so no new CSS is needed.
+  // Small reusable "label + slider + live readout + reset" row on the shared
+  // .vmu-setting-row / .vmu-slider-* classes, so no new CSS is needed.
   function vmuCoveredSliderRow(id, label, min, max, step, value, unit) {
     return `
       <div class="vmu-setting-row vmu-slider-row">
@@ -6300,8 +6726,75 @@
   // sidesteps ever having two copies of the same ids mounted at once.
   let settingsPanelOpen = false;
 
+  // While the settings window is open the page under it does not scroll: a wheel
+  // turn or a scroll key that would move the page — directly, or by chaining from
+  // a box that is already at its end — is cancelled. A box that can still scroll
+  // that way (the settings list, a drop-down list) scrolls as usual.
+  function vmuCanScroll(el, dx, dy) {
+    for (; el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
+      const cs = getComputedStyle(el);
+      if (dy && /(auto|scroll)/.test(cs.overflowY) && el.scrollHeight > el.clientHeight + 1
+        && (dy < 0 ? el.scrollTop > 0 : el.scrollTop + el.clientHeight < el.scrollHeight - 1)) return true;
+      if (dx && /(auto|scroll)/.test(cs.overflowX) && el.scrollWidth > el.clientWidth + 1
+        && (dx < 0 ? el.scrollLeft > 0 : el.scrollLeft + el.clientWidth < el.scrollWidth - 1)) return true;
+    }
+    return false;
+  }
+  const SCROLL_KEYS = { ' ': 1, PageDown: 1, PageUp: -1, ArrowDown: 1, ArrowUp: -1, End: 1, Home: -1 };
+  function settingsScrollGuard(e) {
+    if (!settingsPanelOpen) return;
+    const t = e.target instanceof Element ? e.target : null;
+    if (e.type === 'wheel') {
+      if (e.ctrlKey) return; // page zoom
+      if (!vmuCanScroll(t, e.deltaX, e.deltaY)) e.preventDefault();
+      return;
+    }
+    let dir = SCROLL_KEYS[e.key];
+    if (!dir || e.altKey || e.ctrlKey || e.metaKey) return;
+    // keys typed into a field, or Space on a button, are not scrolling
+    if (t && t.closest('input, textarea, select, button, a, [role="button"], [role="tab"], [role="slider"], [contenteditable]:not([contenteditable="false"])')) return;
+    if (e.key === ' ' && e.shiftKey) dir = -1;
+    if (!vmuCanScroll(t, 0, dir)) e.preventDefault();
+  }
+  function setSettingsScrollLock(on) {
+    const fn = on ? 'addEventListener' : 'removeEventListener';
+    window[fn]('wheel', settingsScrollGuard, { capture: true, passive: false });
+    window[fn]('keydown', settingsScrollGuard, { capture: true });
+  }
+
+  // Upload / check mode. Switched from the side panel (vmuDock); everything that
+  // shows the mode follows here.
+  function setWorkMode(mode) {
+    if (mode !== 'check') mode = 'upload';
+    if (mode === settings.workMode) return;
+    settings.workMode = mode;
+    saveSettings();
+    const isCheck = mode === 'check';
+    document.querySelectorAll('[data-vmu-mode]').forEach(b => {
+      b.classList.toggle('active', b.dataset.vmuMode === mode);
+      b.setAttribute('aria-pressed', String(b.dataset.vmuMode === mode));
+    });
+    document.getElementById('vmu-upload-only-section')?.classList.toggle('vmu-row-disabled', isCheck);
+    document.getElementById('vmu-skip-uploaded-row')?.classList.toggle('vmu-row-disabled', isCheck);
+    document.getElementById('vmu-upload-only-note')?.classList.toggle('vmu-sx-hidden', !isCheck);
+    // Update dropzone hint to reflect the active mode
+    const dzLabel = document.querySelector('#vmu-dropzone .vmu-dz-label');
+    const dzHint = document.querySelector('#vmu-dropzone .vmu-dz-hint');
+    if (dzLabel) dzLabel.textContent = isCheck
+      ? 'Перетащите MP3 для проверки'
+      : 'Перетащите аудиофайлы сюда';
+    if (dzHint) dzHint.textContent = isCheck
+      ? 'имена файлов будут сверены с треками на странице'
+      : 'MP3 или любой другой формат — конвертируем в MP3 · до 200 МБ';
+    const headerTitle = document.getElementById('vmu-header-title');
+    if (headerTitle) headerTitle.textContent = isCheck ? 'Проверка аудиозаписей' : 'Загрузка аудиозаписей';
+  }
+
   function closeSettingsPanel() {
+    if (settingsPanelOpen) setSettingsScrollLock(false);
     settingsPanelOpen = false;
+    procPreviewCleanup?.();
+    procPreviewCleanup = null;
     document.getElementById('vmu-settings-modal')?.remove();
     const toolbarBtn = document.getElementById('vmu-toolbar-settings-btn');
     if (toolbarBtn) toolbarBtn.style.color = '';
@@ -6311,6 +6804,7 @@
     syncVmuTheme(); // cheap self-heal in case the observer's target got replaced
     if (document.getElementById('vmu-settings-modal')) { closeSettingsPanel(); return; }
     closeSoundCloudPanel();
+    if (!settingsPanelOpen) setSettingsScrollLock(true);
     settingsPanelOpen = true;
     const modal = document.createElement('div');
     modal.id = 'vmu-settings-modal';
@@ -6342,15 +6836,15 @@
     swap:     '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8h13"/><path d="M15 5l3 3-3 3"/><path d="M19 16H6"/><path d="M9 13l-3 3 3 3"/></svg>',
     ui:       '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M9.5 4.5v15"/></svg>',
     download: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v12"/><path d="M7 11l5 5 5-5"/><path d="M5 20h14"/></svg>',
-    slim:     '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h2.5l2-6 3 12 3-9 2 5 1.5-2H21"/></svg>',
+    proc:     '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.22 4.22l2.12 2.12M17.66 17.66l2.12 2.12M2 12h3M19 12h3M4.22 19.78l2.12-2.12M17.66 6.34l2.12-2.12"/></svg>',
     search:   '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4-4"/></svg>',
   };
   const SX_SECTIONS = [
-    { id: 'upload',   title: 'Загрузка',       sub: 'Режим работы, плейлист, обложка и метаданные' },
+    { id: 'upload',   title: 'Загрузка',       sub: 'Сверка с треками на странице, теги, плейлист после загрузки' },
+    { id: 'proc',     title: 'Обработка аудио', sub: 'Локальная обработка треков в браузере перед загрузкой' },
     { id: 'swap',     title: 'Подмена треков', sub: 'Треки играют в версиях из вашего сообщества' },
-    { id: 'ui',       title: 'Интерфейс',      sub: 'Колонки, панели и положение контента' },
     { id: 'download', title: 'Скачивание',     sub: 'Скачивание плейлистов' },
-    { id: 'slim',     title: 'Обфускация',     sub: 'Приёмы, которые меняют звук и метаданные при загрузке' },
+    { id: 'ui',       title: 'Интерфейс',      sub: 'Закрепление, скрытие блоков, положение и производительность' },
     { id: 'worker',   title: 'API воркера',   sub: 'Подключение для фонового приёма команд' },
   ];
 
@@ -6366,15 +6860,7 @@
     const isCheck = settings.workMode === 'check';
     // anything saved from the old two-tab layout opens on the first section
     const tab = SX_SECTIONS.some(s => s.id === settingsActiveTab) ? settingsActiveTab : 'upload';
-    const slimOn = settings.slimEnabled;
-    const slimSjOk = slimOn && settings.slimSj;
-    const slimRdOk = slimOn && settings.slimRd;
-    const slimDcOk = slimOn && settings.slimDc;
-    const slimMpOk = slimOn && settings.slimMp;
-    const slimBdOk = slimOn && settings.slimBd;
-    const slimTagOk = slimOn && settings.slimCommunityTag;
-    const BROKEN_TYPES = ['HUGE (1–10 часов)', 'TINY (0–3 сек)', 'RANDOM (1–120 мин)', 'MAX'];
-    const QUALITY_PRESETS = ['320 kbps', '256 kbps', '192 kbps', '128 kbps'];
+    const procOn = audioProc.enabled;
 
     // ── small builders ──────────────────────────────────────────────────────
     const tgl = (id, on) => `<label class="vmu-toggle"><input type="checkbox" id="${id}" ${on ? 'checked' : ''}><span class="vmu-toggle-track"></span></label>`;
@@ -6399,45 +6885,29 @@
         <span class="vmu-slider-value" id="${id}-val">${shown}</span>
         ${reset ? `<button type="button" id="${id}-reset" class="vmu-slider-reset" title="Сбросить">↺</button>` : ''}
       </div>`;
-    // A group of the obfuscation pane: a header with its own switch + a body.
-    const group = (id, toggleId, checked, title, body, bodyOk) => `
-      <div class="vmu-sx-group${slimOn ? '' : ' vmu-row-disabled'}" id="${id}-group">
-        <div class="vmu-sx-group-head">
-          ${tgl(toggleId, checked)}
-          <span class="vmu-sx-group-title">${title}</span>
-        </div>
-        <div class="vmu-sx-group-body${bodyOk ? '' : ' vmu-row-disabled'}" id="${id}-body">${body}</div>
-      </div>`;
-
     const indexStatus = previewIndexStatusText();
     const offsetShown = `${settings.contentOffsetX > 0 ? '+' : ''}${settings.contentOffsetX}px`;
 
     // ── panes ───────────────────────────────────────────────────────────────
     const paneUpload = `
-      ${card('Режим работы', `
-        ${row('Режим', 'Проверка — сверить имена файлов с треками на странице, без загрузки', `
-          <div class="vmu-mode-switch" id="vmu-mode-switch" role="tablist">
-            <button type="button" data-vmu-mode="upload" class="${isCheck ? '' : 'active'}">Загрузка</button>
-            <button type="button" data-vmu-mode="check" class="${isCheck ? 'active' : ''}">Проверка</button>
-          </div>`)}
+      ${card('Сверка с треками на странице', `
         ${row('Сканировать всю страницу', 'Если выключено, сверка и отбор перед загрузкой проверяют первые 100 треков', tgl('vmu-check-fullpage-toggle', settings.checkFullPage))}
+        ${row('Пропускать уже загруженные треки',
+          'Перед загрузкой сверяет названия и исполнителей с аудиозаписями на странице.',
+          tgl('vmu-skip-uploaded-toggle', settings.skipUploadedTracks), { id: 'vmu-skip-uploaded-row', cls: isCheck ? 'vmu-row-disabled' : '' })}
       `, { id: 'vmu-general-section' })}
 
       <div class="vmu-sx-note${isCheck ? '' : ' vmu-sx-hidden'}" id="vmu-upload-only-note">
-        Сейчас включена «Проверка» — настройки загрузки ниже не действуют, пока не вернётесь в режим «Загрузка».
+        Сейчас включён режим «Проверка» — настройки загрузки не действуют. Режим переключается на боковой панели справа от ленты.
       </div>
 
       <div class="vmu-sx-stack${isCheck ? ' vmu-row-disabled' : ''}" id="vmu-upload-only-section">
-        ${card('Файлы', row('Пропускать уже загруженные треки',
-          'Перед загрузкой сверяет названия и исполнителей с аудиозаписями на странице.',
-          tgl('vmu-skip-uploaded-toggle', settings.skipUploadedTracks)))}
+        ${card('Теги трека', row('Авто-метаданные', 'Заполнить исполнителя и название из имени файла, если теги пусты', tgl('vmu-meta-toggle', settings.autoMeta)))}
         ${card('Авто-плейлист', `
           ${row('Создавать плейлист после загрузки', 'Загруженные треки сразу попадут в новый плейлист', tgl('vmu-ap-toggle', settings.autoPlaylist))}
           ${row('Проверять дубликаты плейлиста', 'Спросить перед созданием, если плейлист с таким названием уже есть', tgl('vmu-dupcheck-toggle', settings.dupPlaylistCheck), { id: 'vmu-dupcheck-row', cls: `vmu-sx-sub${settings.autoPlaylist ? '' : ' vmu-row-disabled'}` })}
           ${row('Добавлять в существующий плейлист', 'Дозаливать треки в найденный плейлист того же альбома', tgl('vmu-autoadd-toggle', settings.autoAddToExistingPlaylist), { id: 'vmu-autoadd-row', cls: `vmu-sx-sub vmu-sx-sub2${settings.autoPlaylist ? '' : ' vmu-row-disabled'}` })}
           ${row('Сверять с Genius перед добавлением', 'Добавлять только недостающие по треклисту Genius. Медленнее — открывает дополнительные вкладки', tgl('vmu-geniusvalidate-toggle', settings.geniusValidateAutoAdd), { id: 'vmu-geniusvalidate-row', cls: `vmu-sx-sub vmu-sx-sub3${settings.autoPlaylist && settings.autoAddToExistingPlaylist ? '' : ' vmu-row-disabled'}` })}
-        `)}
-        ${card('Обложка и метаданные', `
           ${row('Обложка плейлиста', 'Базовый JPG/PNG, лучше 1000×1000', `
             <div class="vmu-sx-coverctl">
               ${hasCover ? `<div id="vmu-cover-preview" title="Нажмите для смены"></div>` : ''}
@@ -6446,9 +6916,8 @@
                 <input type="file" id="vmu-cover-input" accept="image/*" style="display:none">
               </label>
               ${hasCover ? `<button id="vmu-cover-clear" title="Удалить обложку">✕</button>` : ''}
-            </div>`, { id: 'vmu-cover-row', cls: settings.autoPlaylist ? '' : 'vmu-row-disabled' })}
-          ${row('Обложка из ID3', 'Брать встроенную обложку первого трека, если выше ничего не выбрано', tgl('vmu-id3cover-toggle', settings.autoCoverFromId3), { id: 'vmu-id3cover-row', cls: settings.autoPlaylist && !settings.coverDataUrl ? '' : 'vmu-row-disabled' })}
-          ${row('Авто-метаданные', 'Заполнить исполнителя и название из имени файла, если теги пусты', tgl('vmu-meta-toggle', settings.autoMeta))}
+            </div>`, { id: 'vmu-cover-row', cls: `vmu-sx-sub${settings.autoPlaylist ? '' : ' vmu-row-disabled'}` })}
+          ${row('Обложка из ID3', 'Брать встроенную обложку первого трека, если выше ничего не выбрано', tgl('vmu-id3cover-toggle', settings.autoCoverFromId3), { id: 'vmu-id3cover-row', cls: `vmu-sx-sub vmu-sx-sub2${settings.autoPlaylist && !settings.coverDataUrl ? '' : ' vmu-row-disabled'}` })}
         `)}
       </div>`;
 
@@ -6476,11 +6945,13 @@
       `)}`;
 
     const paneUi = `
-      ${card('Колонки и панели', `
+      ${card('Закрепление при прокрутке', `
         ${row('Закрепить сайдбар', 'Левая колонка следует за прокруткой страницы', tgl('vmu-pin-sidebar-toggle', settings.pinSidebar))}
         ${row('Закрепить панель вкладок', '«Моя музыка» / «Обзор» / поиск сливаются с верхней панелью при прокрутке', tgl('vmu-pin-tabs-toggle', settings.pinTabsBar))}
-        ${row('Скрыть кнопку «Наверх»', 'Полностью убрать левую полосу со скроллом наверх', tgl('vmu-hide-stl-toggle', settings.hideScrollToTop))}
-        ${row('Скрыть «Музыка друзей»', 'Убрать блок с прослушанным у друзей на странице «Моя музыка»', tgl('vmu-hide-friends-music-toggle', settings.hideFriendsMusic))}
+      `)}
+      ${card('Скрыть элементы VK', `
+        ${row('Кнопка «Наверх»', 'Полностью убрать левую полосу со скроллом наверх', tgl('vmu-hide-stl-toggle', settings.hideScrollToTop))}
+        ${row('Блок «Музыка друзей»', 'Убрать блок с прослушанным у друзей на странице «Моя музыка»', tgl('vmu-hide-friends-music-toggle', settings.hideFriendsMusic))}
       `)}
       ${card('Положение', `
         ${row('Смещение контента', 'Сдвиг сайдбара и основной колонки по горизонтали', slider('vmu-offset-x', -400, 400, 5, settings.contentOffsetX, offsetShown, true), { stack: true })}
@@ -6495,72 +6966,164 @@
         ${row('Потоков скачивания', 'Сколько треков плейлиста скачивать одновременно', slider('vmu-dl-threads', 1, 25, 1, settings.downloadThreads, String(settings.downloadThreads), true), { stack: true })}
       `)}`;
 
-    const paneSlim = `
-      ${card('', `
-        ${row('Обфускация аудио', 'Главный переключатель. Ниже включаются отдельные приёмы — все они действуют только при включённой обфускации', tgl('vmu-slim-enabled', slimOn))}
-      `)}
+    const procInput = (id, field, value) => {
+      const v = value ?? field.def;
+      const label = escHtml(field.label);
+      const attrs = `id="${id}" class="vmu-sx-input" aria-label="${label}"`;
+      if (field.type === 'select') {
+        const values = field.values || field.options.map((_, i) => i);
+        const selected = values.includes(v) ? values.indexOf(v) : Number.isInteger(v) ? v : field.def;
+        return '<select ' + attrs + '>' + field.options.map((name, i) =>
+          `<option value="${i}"${i === selected ? ' selected' : ''}>${escHtml(name)}</option>`).join('') + '</select>';
+      }
+      if (field.type === 'boolean') return tgl(id, v);
+      // one value, shown as several boxes: hours/minutes/seconds, three harmonics
+      if (field.ui === 'hms') {
+        const total = Math.max(0, Math.round(Number(v) || 0));
+        const part = (key, min, max, val, unit) => `<label class="vmu-proc-part"><input type="number" class="vmu-sx-input" data-part="${key}" min="${min}" max="${max}" step="1" value="${val}" aria-label="${unit}"><span>${unit}</span></label>`;
+        return `<div class="vmu-proc-multi" id="${id}-box"><input type="hidden" id="${id}" value="${total}">` +
+          part('h', 1, 24, Math.floor(total / 3600), 'ч') + part('m', 0, 59, Math.floor(total % 3600 / 60), 'мин') + part('s', 0, 59, total % 60, 'с') + '</div>';
+      }
+      if (field.ui === 'harm3') {
+        const h = String(v).trim().split(/\s+/);
+        return `<div class="vmu-proc-multi" id="${id}-box"><input type="hidden" id="${id}" value="${escHtml(String(v))}">` +
+          [0, 1, 2].map(i => `<input type="number" class="vmu-sx-input" data-part="${i}" min="0" max="1" step="0.01" value="${escHtml(h[i] ?? '')}" aria-label="h${i + 2}">`).join('') + '</div>';
+      }
+      if (field.type === 'number') {
+        // as wide as its longest value needs, not a fixed block
+        const chars = Math.min(10, Math.max(3, String(field.min).length, String(field.max).length, String(v).length));
+        return `<input ${attrs} type="number" style="width:${chars + 1}ch" min="${field.min}" max="${field.max}" step="${field.step}" value="${escHtml(String(v))}">`;
+      }
+      return `<textarea ${attrs} rows="4" placeholder="${escHtml(field.placeholder || '')}">${escHtml(v)}</textarea>`;
+    };
+    const procFileInput = (role, accept, empty = 'Выбрать файл') =>
+      `<label class="vmu-sx-btn vmu-proc-file"><span id="vmu-proc-file-name-${role}">${escHtml(procFiles[role]?.name || empty)}</span><input type="file" id="vmu-proc-file-${role}" accept="${accept}" hidden></label>`;
+    const procNum = n => String(n).replace('.', ',');
+    const procFieldHint = (op, f) => f.type === 'number' && f.ui !== 'hms'
+      ? `<span class="vmu-proc-range" id="vmu-proc-p-${op.id}-${f.id}-hint">от ${procNum(f.min)} до ${procNum(f.max)}</span>` : '';
+    const procLabel = (text, tip) => escHtml(text) + (tip ? helpIcon(tip) : '');
+    // notch constructor of «Спектральный джиттер» (the desktop's «Конструктор»)
+    const procSjText = String(audioProc.params.spectral_jitter?.spectral_jitter_manual_config || '');
+    if (procSjText.trim()) procSjRows = procSjParse(procSjText);
+    else if (!procSjRows) procSjRows = PROC_SJ_PRESETS[0][1].map(r => [...r]);
+    const procSjOn = procSjText.trim() ? 1 : (procSjMode ?? 0);
+    procSjMode = procSjOn;
+    const procSjBlock = (op, f) => {
+      const id = `vmu-proc-p-${op.id}-${f.id}`;
+      return `<div class="vmu-proc-sjc${procSjOn ? '' : ' vmu-sx-hidden'}" id="vmu-proc-sjc">
+        <input type="hidden" id="${id}" value="${escHtml(procSjText)}">
+        <div class="vmu-proc-sj-presets"><span>Пресет:</span>${PROC_SJ_PRESETS.map(([name], i) =>
+          `<button type="button" class="vmu-sx-btn vmu-proc-mini" data-vmu-sj-preset="${i}">${name}</button>`).join('')}</div>
+        <div class="vmu-proc-sj-head"><span>Частота (Гц)</span><span>Ослабл. (dB)</span><span>Q</span></div>
+        <div id="vmu-proc-sjrows">${procSjRowsHtml(procSjRows)}</div>
+        <button type="button" class="vmu-sx-btn vmu-proc-sj-add" id="vmu-proc-sjadd">+ Добавить фильтр</button>
+        <p class="vmu-sx-hint vmu-proc-sj-err" id="${id}-hint"></p>
+      </div>`;
+    };
+    const procFieldRow = (op, f, values) => {
+      const id = `vmu-proc-p-${op.id}-${f.id}`;
+      if (f.ui === 'sjrows') return procSjBlock(op, f);
+      const cls = 'vmu-proc-field' + (f.showIf && !f.showIf(values) ? ' vmu-sx-hidden' : '') +
+        (f.enableIf && !f.enableIf(values) ? ' vmu-row-disabled' : '');
+      const rowId = `vmu-proc-f-${op.id}-${f.id}`;
+      const stored = audioProc.params[op.id]?.[f.id];
+      if (f.type === 'text') {
+        return `<div class="vmu-sx-row vmu-sx-row-stack ${cls}" id="${rowId}"><div class="vmu-sx-ctl">${procInput(id, f, stored)}</div></div>`;
+      }
+      return row(procLabel(f.label, f.tip), procFieldHint(op, f), procInput(id, f, stored), { cls, id: rowId });
+    };
+    const procToggleRow = o => row(procLabel(o.label, o.tip), '', tgl('vmu-proc-op-tgl-' + o.id, !!audioProc.ops[o.id]), { cls: 'vmu-proc-field' });
+    const procOpCard = op => {
+      const on = !!audioProc.ops[op.id];
+      const values = procParamValues(op);
+      const parts = [row(procLabel(op.label || 'Включить', op.tip), '', tgl('vmu-proc-op-tgl-' + op.id, on), { cls: 'vmu-proc-op-head' })];
+      if (op.needsFile) parts.push(row('Файл', 'После перезагрузки страницы его нужно выбрать заново.', procFileInput(op.id, 'audio/*'), { cls: 'vmu-proc-field' }));
+      if (op.pre === 'sjmode') {
+        parts.push(row('Режим', '', procInput('vmu-proc-sjmode', procSelect('sjmode', 'Режим', ['Случайные', 'Конструктор']), procSjOn ? 'Конструктор' : 'Случайные'), { cls: 'vmu-proc-field' }));
+      }
+      if (op.pre === 'fpjpresets') {
+        parts.push(row('Пресет', '', `<div class="vmu-proc-presets">${PROC_FPJ_PRESETS.map(([name], i) =>
+          `<button type="button" class="vmu-sx-btn vmu-proc-mini" data-vmu-fpj-preset="${i}">${name}</button>`).join('')}</div>`, { cls: 'vmu-proc-field' }));
+      }
+      for (const f of op.fields) {
+        parts.push(procFieldRow(op, f, values));
+        if (op.inline && op.inline[0] === f.id) parts.push(procToggleRow(PROC_OPS.find(o => o.id === op.inline[1])));
+      }
+      if (op.note) parts.push(`<div class="vmu-proc-note">${escHtml(op.note)}</div>`);
+      const reset = op.fields.length ? `<div class="vmu-proc-op-foot"><button type="button" class="vmu-proc-link" data-vmu-proc-reset="${op.id}">Вернуть значения по умолчанию</button></div>` : '';
+      return card(escHtml(op.title), parts.join('') + reset, { cls: 'vmu-proc-op' + (on ? ' is-on' : ''), id: 'vmu-proc-op-' + op.id });
+    };
+    const procBundleCard = (spec, i) => card(escHtml(spec.title),
+      spec.ops.map(id => procToggleRow(PROC_OPS.find(o => o.id === id))).join(''), { cls: 'vmu-proc-op vmu-proc-bundle', id: 'vmu-proc-bundle-' + i });
+    const procCardHtml = (spec, i) => typeof spec === 'string' ? procOpCard(PROC_OPS.find(o => o.id === spec)) : procBundleCard(spec, i);
 
-      ${group('vmu-slim-sj', 'vmu-slim-sj', settings.slimSj, 'Спектральный джиттер', `
-        ${row('Режим', '', buildDropdownHtml('vmu-slim-sj-mode-dd', ['Случайные', 'Конструктор'], settings.slimSjMode))}
-        ${row('Количество полос', '', slider('vmu-slim-sj-count', 1, 50, 1, settings.slimSjCount, String(settings.slimSjCount)))}
-        ${row('Глубина аттенюации (дБ)', '', slider('vmu-slim-sj-att', 1, 40, 0.5, settings.slimSjAtt, `${settings.slimSjAtt} дБ`))}
-        ${row('Адаптивные частоты', 'По пикам спектра', tgl('vmu-slim-sj-adaptive', settings.slimSjAdaptive), { id: 'vmu-slim-sj-adaptive-row' })}
-        ${row('Временна́я модуляция', '±1.5 дБ, 0.15 Гц', tgl('vmu-slim-sj-temporal', settings.slimSjTemporal))}
-        ${row('Компенсирующий буст', '+0.5 дБ на F×1.5', tgl('vmu-slim-sj-boost', settings.slimSjBoost))}
-        ${row('Добавить шум', '', tgl('vmu-slim-sj-noise', settings.slimSjNoise))}
-        <div id="vmu-slim-sj-constructor"${settings.slimSjMode !== 1 ? ' style="display:none"' : ''}>
-          <div class="vmu-slim-sj-presets">
-            <span class="vmu-sx-mini">Пресет:</span>
-            ${['Мягкий', 'Лёгкий', 'Средний', 'Сильный', 'Жёсткий', 'Максимум'].map((n, i) =>
-              `<button class="vmu-slim-preset-btn" data-sj-preset="${i}">${n}</button>`).join('')}
+    const meta = audioProc.meta;
+    const metaRows = Object.entries(PROC_META_FIELDS).map(([id, label]) => {
+      const mode = meta.modes[id] || 'keep';
+      return row(label, '', procInput('vmu-proc-meta-mode-' + id,
+        procSelect(id, label, ['Не трогать', 'Заменить на', 'Дописать', 'Очистить'], 0, ['keep', 'set', 'append', 'clear']), mode) +
+        `<input type="text" aria-label="${label}" id="vmu-proc-meta-${id}" class="vmu-sx-input vmu-proc-meta-text" placeholder="${label}" value="${escHtml(meta.fields[id] || '')}"${mode === 'set' || mode === 'append' ? '' : ' disabled'}>`,
+        { cls: 'vmu-proc-meta-row' });
+    });
+    const procVolume = Math.round((audioProc.ops.output_volume ? Number(audioProc.params.output_volume?.output_volume ?? 1) : 1) * 100) || 0;
+    const procTab = ([id, title]) =>
+      `<button type="button" role="tab" data-vmu-proc-tab="${id}" class="${procSubTab === id ? 'active' : ''}" aria-selected="${procSubTab === id}">${title}<span class="vmu-proc-tab-count" id="vmu-proc-tab-count-${id}"></span></button>`;
+    const procSub = (id, body) => `<div class="vmu-proc-sub" data-vmu-proc-sub="${id}"${procSubTab === id ? '' : ' hidden'}>${body}</div>`;
+    const PROC_ICO_OPEN = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/><path d="M12 16v-5.5"/><path d="m9.5 13 2.5-2.5 2.5 2.5"/></svg>';
+    const PROC_ICO_SAVE = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4.5h11.5l3 3V18a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 18V6A1.5 1.5 0 0 1 6 4.5z"/><path d="M8 4.5v4h7v-4"/><rect x="7.5" y="13" width="9" height="6.5" rx="1"/></svg>';
+    // Header: master switch with a status line, preset buttons, then one line of
+    // chips of the enabled operations. Its height never changes.
+    const paneProc = `
+      <div class="vmu-proc" id="vmu-proc">
+      <div class="vmu-sx-card vmu-proc-head${procOn ? ' is-on' : ''}" id="vmu-proc-head">
+        <div class="vmu-proc-head-main">
+          <div class="vmu-proc-head-info">
+            <span class="vmu-proc-head-title">Обработка перед загрузкой</span>
+            <span class="vmu-proc-head-status" id="vmu-proc-head-status" role="status"></span>
           </div>
-          <div class="vmu-slim-sj-table-hdr">
-            <span>Частота (Гц)</span><span>Ослаб. (дБ)</span><span>Q</span><span></span>
+          <div class="vmu-proc-head-tools">
+            <button type="button" class="vmu-proc-ico-btn" id="vmu-proc-import-btn" data-vmu-tip="Загрузить пресет из файла" aria-label="Загрузить пресет из файла">${PROC_ICO_OPEN}</button>
+            <input type="file" id="vmu-proc-import" accept=".json,application/json" hidden>
+            <button type="button" class="vmu-proc-ico-btn" id="vmu-proc-export" data-vmu-tip="Сохранить пресет в файл" aria-label="Сохранить пресет в файл">${PROC_ICO_SAVE}</button>
+            <span class="vmu-proc-head-sep" aria-hidden="true"></span>
+            ${tgl('vmu-proc-enabled', procOn)}
           </div>
-          <div id="vmu-slim-sj-rows">
-            ${(settings.slimSjManualFilters || []).map((flt, i) => `
-            <div class="vmu-slim-sj-row" data-sj-row="${i}">
-              <input type="number" class="vmu-slim-sj-num vmu-slim-sj-freq" min="20" max="20000" step="50" value="${flt.freq}">
-              <input type="number" class="vmu-slim-sj-num vmu-slim-sj-att-v" min="1" max="40" step="0.5" value="${flt.att}">
-              <input type="number" class="vmu-slim-sj-num vmu-slim-sj-q" min="0.5" max="10" step="0.1" value="${flt.q}">
-              <button class="vmu-slim-sj-del-btn" data-del-row="${i}">✕</button>
-            </div>`).join('')}
-          </div>
-          <button id="vmu-slim-sj-add-row">+ Добавить фильтр</button>
         </div>
-      `, slimSjOk)}
-
-      ${group('vmu-slim-rd', 'vmu-slim-rd', settings.slimRd, 'Дрейф ресемплинга', `
-        ${row('Величина дрейфа (Гц)', '', slider('vmu-slim-rd-amount', 1, 100, 1, settings.slimRdAmount, `${settings.slimRdAmount} Гц`))}
-        ${row('Вибрато-модуляция', '', tgl('vmu-slim-rd-var', settings.slimRdVar))}
-      `, slimRdOk)}
-
-      ${group('vmu-slim-dc', 'vmu-slim-dc', settings.slimDc, 'DC-смещение', `
-        ${row('Величина смещения', '', slider('vmu-slim-dc-val', 1, 1000, 1, Math.round(settings.slimDcVal * 1e6), (settings.slimDcVal).toExponential(1)))}
-      `, slimDcOk)}
-
-      ${group('vmu-slim-mp', 'vmu-slim-mp', settings.slimMp, 'Микропитч', `
-        ${row('Сдвиг (центы)', '', slider('vmu-slim-mp-cents', 0.1, 50, 0.1, settings.slimMpCents, `${settings.slimMpCents} ¢`))}
-        ${row('Случайное направление (±)', '', tgl('vmu-slim-mp-rand', settings.slimMpRand))}
-      `, slimMpOk)}
-
-      ${group('vmu-slim-bd', 'vmu-slim-bd', settings.slimBd, 'Поддельная длительность (TLEN)', `
-        ${row('Тип фальсификации', '', buildDropdownHtml('vmu-slim-bd-type-dd', BROKEN_TYPES, settings.slimBdType))}
-      `, slimBdOk)}
-
-      <div class="vmu-sx-group${slimOn ? '' : ' vmu-row-disabled'}" id="vmu-slim-output-group">
-        <div class="vmu-sx-group-head"><span class="vmu-sx-group-title">Выходной файл</span></div>
-        <div class="vmu-sx-group-body">
-          ${row('Битрейт MP3', '', buildDropdownHtml('vmu-slim-bitrate-dd', QUALITY_PRESETS, [320, 256, 192, 128].indexOf(settings.slimBitrate)))}
-          ${row('Громкость выхода', '', slider('vmu-slim-volume', 0, 200, 1, settings.slimVolume, `${settings.slimVolume}%`))}
-          ${row('Сохранить метаданные', '', tgl('vmu-slim-preserve-meta', settings.slimPreserveMeta))}
-          ${row('Сохранить обложку', '', tgl('vmu-slim-preserve-cover', settings.slimPreserveCover))}
+        <div class="vmu-proc-head-ops">
+          <div class="vmu-proc-active" id="vmu-proc-active"></div>
+          <button type="button" class="vmu-proc-clear" id="vmu-proc-clear" data-vmu-tip="Выключить все операции (параметры сохранятся)">Сбросить</button>
         </div>
       </div>
-
-      ${group('vmu-slim-tag', 'vmu-slim-tag', settings.slimCommunityTag, 'Тег сообщества', `
-        ${row('Текст метки', '', `<input type="text" id="vmu-slim-tag-text" class="vmu-sx-input" placeholder="@club123456" value="${settings.slimCommunityTagText ? settings.slimCommunityTagText.replace(/"/g, '&quot;') : ''}" maxlength="120">`, { stack: true })}
-      `, slimTagOk)}`;
+      <div class="vmu-proc-tabbar">
+        <div class="vmu-proc-tabs" role="tablist">${PROC_LAYOUT.map(t => procTab([t.id, t.title])).join('')}<span class="vmu-proc-tabs-sep" aria-hidden="true"></span>${procTab(['output', 'Вывод'])}${procTab(['check', 'Проверка'])}</div>
+      </div>
+      ${PROC_LAYOUT.map(tab => procSub(tab.id, tab.cards.map(procCardHtml).join(''))).join('')}
+      ${procSub('output', `
+        ${card('Настройки вывода',
+          row('Качество', '', procInput('vmu-proc-quality', PROC_QUALITY, audioProc.render.quality)) +
+          row('Громкость вывода', '', `<div class="vmu-proc-vol"><input type="range" class="vmu-slider" id="vmu-proc-volume" min="0" max="200" step="1" value="${procVolume}" aria-label="Громкость вывода"><span class="vmu-slider-value" id="vmu-proc-volume-val">${procVolume}%</span></div>`) +
+          row('Сохранять оригинальные теги', '', tgl('vmu-proc-preserve-tags', meta.preserveTags)) +
+          row('Рандомные названия в тегах', '', tgl('vmu-proc-random-title', meta.randomTitle)) +
+          row('Lossless промежуточные файлы (WAV вместо MP3)', 'Рекомендуется: исключает повторное перекодирование при нарезке/склейке', tgl('vmu-proc-lossless', audioProc.render.lossless_intermediate)) +
+          row('Перекодировать всегда', 'Пересжимать трек, даже если ни одна операция не включена.', tgl('vmu-proc-reencode', audioProc.render.reencode)))}
+        ${card('Обложка', row('Обложка', '',
+          procInput('vmu-proc-cover', procSelect('cover', 'Обложка', ['Сохранять оригинальную', 'Загрузить свою', 'Удалить'], 0, ['keep', 'replace', 'remove']), meta.cover) +
+          `<span id="vmu-proc-cover-picker" class="vmu-proc-cover-pick${meta.cover === 'replace' ? '' : ' is-off'}">${procFileInput('cover', 'image/jpeg,image/png', 'Выбрать JPEG или PNG')}</span>`))}
+        ${card('Метаданные', metaRows.join(''))}`)}
+      ${procSub('check', card('Предпросмотр',
+        row('Трек для предпросмотра', 'Обработка идёт по текущим настройкам, даже если она выключена. В VK ничего не загружается.',
+          `<label class="vmu-sx-btn vmu-proc-file"><span id="vmu-proc-preview-name">Выбрать аудиофайл</span><input type="file" id="vmu-proc-preview-source" accept="audio/*" hidden></label>`) +
+        `<div class="vmu-proc-check">
+          <div class="vmu-proc-check-btns">
+            <button type="button" class="vmu-sx-btn vmu-proc-primary" id="vmu-proc-preview-run">Предпросмотр</button>
+            <button type="button" class="vmu-sx-btn" id="vmu-proc-preview-cancel" hidden>Отменить</button>
+          </div>
+          <div class="vmu-slim-track vmu-proc-bar" id="vmu-proc-preview-bar" hidden><div class="vmu-slim-fill"></div></div>
+          <p class="vmu-proc-status" id="vmu-proc-preview-status" role="status"></p>
+          <div class="vmu-proc-local-result" id="vmu-proc-preview-result"></div>
+        </div>`))}
+      <div class="vmu-proc-problem" id="vmu-proc-problem" role="alert" hidden></div>
+      </div>`;
 
     const paneWorker = card('Подключение воркера', `
       <div id="vmu-worker-settings" class="vmu-sx-worker-form">
@@ -6584,7 +7147,7 @@
           </div>
         </div>
       </div>`);
-    const panes = { upload: paneUpload, swap: paneSwap, ui: paneUi, download: paneDownload, slim: paneSlim, worker: paneWorker };
+    const panes = { upload: paneUpload, swap: paneSwap, ui: paneUi, download: paneDownload, proc: paneProc, worker: paneWorker };
     const cur = SX_SECTIONS.find(s => s.id === tab);
 
     return `
@@ -6594,9 +7157,7 @@
             ${SX_SECTIONS.map(s => `
               <button type="button" class="vmu-sx-nav-item${s.id === tab ? ' active' : ''}" data-vmu-sx-tab="${s.id}" title="${s.title}">
                 <span class="vmu-sx-nav-ico">${SX_ICON[s.id]}</span><span class="vmu-sx-nav-txt">${s.title}</span>
-              </button>`).join('')}
-            <div class="vmu-sx-nav-foot">Изменения сохраняются сразу</div>
-          </nav>
+              </button>`).join('')}          </nav>
           <div class="vmu-sx-main">
             <div class="vmu-sx-top">
               <div class="vmu-sx-heading">
@@ -6744,35 +7305,6 @@
 
   function attachSettingsHandlers() {
     attachWorkerSettings();
-    const modeSwitch = document.getElementById('vmu-mode-switch');
-    if (modeSwitch) {
-      modeSwitch.addEventListener('click', e => {
-        const btn = e.target.closest('button[data-vmu-mode]');
-        if (!btn) return;
-        const mode = btn.dataset.vmuMode;
-        if (mode === settings.workMode) return;
-        settings.workMode = mode;
-        saveSettings();
-        modeSwitch.querySelectorAll('button').forEach(b => {
-          b.classList.toggle('active', b.dataset.vmuMode === mode);
-        });
-        const isCheck = mode === 'check';
-        document.getElementById('vmu-upload-only-section')?.classList.toggle('vmu-row-disabled', isCheck);
-        document.getElementById('vmu-upload-only-note')?.classList.toggle('vmu-sx-hidden', !isCheck);
-        // Update dropzone hint to reflect the active mode
-        const dzLabel = document.querySelector('#vmu-dropzone .vmu-dz-label');
-        const dzHint = document.querySelector('#vmu-dropzone .vmu-dz-hint');
-        if (dzLabel) dzLabel.textContent = isCheck
-          ? 'Перетащите MP3 для проверки'
-          : 'Перетащите MP3 файлы сюда';
-        if (dzHint) dzHint.textContent = isCheck
-          ? 'имена файлов будут сверены с треками на странице'
-          : 'не более 200 МБ каждый';
-        const headerTitle = document.getElementById('vmu-header-title');
-        if (headerTitle) headerTitle.textContent = isCheck ? 'Проверка аудиозаписей' : 'Загрузка аудиозаписей';
-      });
-    }
-
     const hideStlToggle = document.getElementById('vmu-hide-stl-toggle');
     if (hideStlToggle) {
       hideStlToggle.addEventListener('change', () => {
@@ -7105,20 +7637,6 @@
       });
     }
 
-    function refreshDisabledGroups() {
-      const on = settings.slimEnabled;
-      ['vmu-slim-sj-group','vmu-slim-rd-group','vmu-slim-dc-group','vmu-slim-mp-group',
-       'vmu-slim-bd-group','vmu-slim-output-group','vmu-slim-tag-group'].forEach(id => {
-        document.getElementById(id)?.classList.toggle('vmu-row-disabled', !on);
-      });
-      document.getElementById('vmu-slim-sj-body')?.classList.toggle('vmu-row-disabled', !(on && settings.slimSj));
-      document.getElementById('vmu-slim-rd-body')?.classList.toggle('vmu-row-disabled', !(on && settings.slimRd));
-      document.getElementById('vmu-slim-dc-body')?.classList.toggle('vmu-row-disabled', !(on && settings.slimDc));
-      document.getElementById('vmu-slim-mp-body')?.classList.toggle('vmu-row-disabled', !(on && settings.slimMp));
-      document.getElementById('vmu-slim-bd-body')?.classList.toggle('vmu-row-disabled', !(on && settings.slimBd));
-      document.getElementById('vmu-slim-tag-body')?.classList.toggle('vmu-row-disabled', !(on && settings.slimCommunityTag));
-    }
-
     function bindToggle(id, key, parse) {
       const el = document.getElementById(id);
       if (!el) return;
@@ -7131,177 +7649,469 @@
       if (el.type === 'range') el.addEventListener('change', saveSettings);
     }
 
-    bindToggle('vmu-slim-enabled', 'slimEnabled');
-    bindToggle('vmu-slim-sj', 'slimSj');
-    bindToggle('vmu-slim-rd', 'slimRd');
-    bindToggle('vmu-slim-dc', 'slimDc');
-    bindToggle('vmu-slim-mp', 'slimMp');
-    bindToggle('vmu-slim-bd', 'slimBd');
-    bindToggle('vmu-slim-sj-noise', 'slimSjNoise');
-    bindToggle('vmu-slim-rd-var', 'slimRdVar');
-    bindToggle('vmu-slim-mp-rand', 'slimMpRand');
-    bindToggle('vmu-slim-preserve-meta', 'slimPreserveMeta');
-    bindToggle('vmu-slim-preserve-cover', 'slimPreserveCover');
-
-    initCustomDropdown('vmu-slim-sj-mode-dd', idx => {
-      settings.slimSjMode = idx;
-      saveSettings();
-      const ctor = document.getElementById('vmu-slim-sj-constructor');
-      if (ctor) ctor.style.display = idx === 1 ? '' : 'none';
-    });
-
-    bindToggle('vmu-slim-sj-adaptive', 'slimSjAdaptive');
-    bindToggle('vmu-slim-sj-temporal', 'slimSjTemporal');
-    bindToggle('vmu-slim-sj-boost',    'slimSjBoost');
-
-    const _SJ_PRESETS = [
-      [{freq:630,att:3.0,q:1.5},{freq:3150,att:4.0,q:1.5}],
-      [{freq:400,att:5.0,q:2.0},{freq:1600,att:6.0,q:2.0},{freq:6300,att:5.0,q:2.0}],
-      [{freq:250,att:8.0,q:2.5},{freq:800,att:9.0,q:2.5},{freq:2500,att:8.0,q:2.5},{freq:8000,att:7.0,q:2.0},{freq:12500,att:6.0,q:1.5}],
-      [{freq:120,att:12.0,q:3.0},{freq:400,att:14.0,q:3.0},{freq:1000,att:15.0,q:3.0},{freq:3150,att:14.0,q:3.0},{freq:6300,att:12.0,q:2.5},{freq:10000,att:10.0,q:2.0}],
-      [{freq:120,att:18.0,q:4.0},{freq:250,att:20.0,q:4.0},{freq:630,att:22.0,q:4.0},{freq:1200,att:20.0,q:4.0},{freq:2500,att:20.0,q:3.5},{freq:4000,att:18.0,q:3.5},{freq:8000,att:18.0,q:3.0},{freq:12500,att:15.0,q:3.0}],
-      [{freq:120,att:25.0,q:5.0},{freq:250,att:28.0,q:5.0},{freq:400,att:30.0,q:5.0},{freq:800,att:28.0,q:5.0},{freq:1200,att:30.0,q:5.0},{freq:2000,att:28.0,q:4.5},{freq:3150,att:28.0,q:4.5},{freq:5000,att:25.0,q:4.0},{freq:8000,att:25.0,q:4.0},{freq:10000,att:22.0,q:4.0},{freq:12500,att:20.0,q:3.5}],
-    ];
-
-    document.querySelectorAll('[data-sj-preset]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const preset = _SJ_PRESETS[parseInt(btn.dataset.sjPreset)];
-        if (!preset) return;
-        settings.slimSjManualFilters = preset.map(f => ({...f}));
-        settings.slimSjMode = 1;
-        settings.slimSjCount = settings.slimSjManualFilters.length;
-        saveSettings();
-        rebuildSettingsPanel();
-      });
-    });
-
-    const _addSjRow = document.getElementById('vmu-slim-sj-add-row');
-    if (_addSjRow) {
-      _addSjRow.addEventListener('click', () => {
-        settings.slimSjManualFilters = [...(settings.slimSjManualFilters || []), {freq: 1000, att: settings.slimSjAtt, q: 2.0}];
-        settings.slimSjCount = settings.slimSjManualFilters.length;
-        saveSettings();
-        rebuildSettingsPanel();
-      });
+    // ── Proc settings handlers ─────────────────────────────────────────────────
+    const procRoot = document.getElementById('vmu-proc');
+    const procEl = id => document.getElementById(id);
+    const PROC_TAB_IDS = [...PROC_LAYOUT.map(t => t.id), 'output'];
+    const procSjOp = PROC_OPS.find(o => o.id === 'spectral_jitter');
+    const procSjField = id => procSjOp.fields.find(f => f.id === id);
+    // Summary line, per-tab counters and the chips follow audioProc.ops.
+    function refreshProcSummary() {
+      if (!procRoot?.isConnected) return;
+      const active = PROC_OPS.filter(op => audioProc.ops[op.id]);
+      const box = procEl('vmu-proc-active');
+      box.replaceChildren();
+      if (!active.length) {
+        box.append(Object.assign(document.createElement('span'), { className: 'vmu-proc-active-empty', textContent: 'Операции не выбраны — включите их во вкладках ниже' }));
+      }
+      const n = active.length, n10 = n % 10, n100 = n % 100;
+      const word = n10 === 1 && n100 !== 11 ? 'операция' : n10 >= 2 && n10 <= 4 && (n100 < 12 || n100 > 14) ? 'операции' : 'операций';
+      procEl('vmu-proc-head')?.classList.toggle('is-on', !!audioProc.enabled);
+      procEl('vmu-proc-head-status').textContent = !audioProc.enabled
+        ? 'Выключена — треки загружаются без изменений'
+        : n ? `Включена · ${n} ${word}` : 'Включена';
+      procEl('vmu-proc-clear').hidden = !n;
+      for (const op of active) {
+        const chip = document.createElement('span');
+        chip.className = 'vmu-proc-chip';
+        const name = Object.assign(document.createElement('button'), { type: 'button', className: 'vmu-proc-chip-name', textContent: op.name, title: 'Показать настройки' });
+        name.dataset.vmuProcJump = op.id;
+        const off = Object.assign(document.createElement('button'), { type: 'button', className: 'vmu-proc-chip-off', textContent: '×', title: 'Выключить' });
+        off.dataset.vmuProcOff = op.id;
+        off.setAttribute('aria-label', 'Выключить «' + op.name + '»');
+        chip.append(name, off);
+        box.append(chip);
+      }
+      for (const tab of PROC_TAB_IDS) {
+        const n = active.filter(op => procTabOf(op.id) === tab).length;
+        const badge = procEl('vmu-proc-tab-count-' + tab);
+        if (badge) badge.textContent = n ? String(n) : '';
+      }
+      // The same check an upload runs, so a bad value shows here, not mid-upload.
+      let problem = '';
+      try { prepareAudioProcessing({ ...audioProc, _files: procFiles }); } catch (e) { problem = e.message; }
+      const problemEl = procEl('vmu-proc-problem');
+      problemEl.textContent = problem ? 'Обработка не запустится: ' + problem : '';
+      problemEl.hidden = !problem;
     }
-
-    document.querySelectorAll('[data-del-row]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const i = parseInt(btn.dataset.delRow);
-        settings.slimSjManualFilters = (settings.slimSjManualFilters || []).filter((_, j) => j !== i);
-        settings.slimSjCount = settings.slimSjManualFilters.length;
-        saveSettings();
-        rebuildSettingsPanel();
-      });
-    });
-
-    document.querySelectorAll('.vmu-slim-sj-row').forEach((row, i) => {
-      const freqEl = row.querySelector('.vmu-slim-sj-freq');
-      const attEl  = row.querySelector('.vmu-slim-sj-att-v');
-      const qEl    = row.querySelector('.vmu-slim-sj-q');
-      const save = () => {
-        if (!settings.slimSjManualFilters[i]) return;
-        settings.slimSjManualFilters[i] = {
-          freq: parseFloat(freqEl.value) || 1000,
-          att:  parseFloat(attEl.value)  || 7,
-          q:    parseFloat(qEl.value)    || 2,
-        };
-        saveSettings();
-      };
-      [freqEl, attEl, qEl].forEach(el => el && el.addEventListener('change', save));
-    });
-
-    initCustomDropdown('vmu-slim-bd-type-dd', idx => {
-      settings.slimBdType = idx;
-      saveSettings();
-    });
-    initCustomDropdown('vmu-slim-bitrate-dd', idx => {
-      settings.slimBitrate = [320, 256, 192, 128][idx] || 320;
-      saveSettings();
-    });
-    if (!vmuDdOutsideClickBound) {
-      vmuDdOutsideClickBound = true;
-      document.addEventListener('click', e => {
-        if (e.target.closest('.vmu-fx-dd')) return;
-        document.querySelectorAll('.vmu-fx-dd-list').forEach(l => {
-          l.style.display = 'none';
-          l.closest('.vmu-fx-dd')?.classList.remove('vmu-fx-dd-open');
-        });
-      });
+    function refreshDisabledGroups() {
+      for (const op of PROC_OPS) {
+        procEl('vmu-proc-op-' + op.id)?.classList.toggle('is-on', !!audioProc.ops[op.id]);
+        // an empty lyrics box is only a mistake while the operation is on
+        for (const f of op.fields) if (f.type === 'text') checkProcField(op, f);
+      }
+      refreshProcSummary();
     }
-
-    function bindSlider(id, key, parse, fmt) {
-      const el = document.getElementById(id);
-      const lbl = document.getElementById(id + '-val');
-      if (!el) return;
-      el.addEventListener('input', () => {
-        settings[key] = parse(el.value);
-        if (lbl) lbl.textContent = fmt(settings[key]);
-      });
-      el.addEventListener('change', saveSettings);
-    }
-    {
-      const _SJ_FREQ_POOL = [60,80,120,160,200,250,315,400,500,630,800,1000,1250,1600,2000,2500,3150,4000,5000,6300,7000,8000,9000,10000,12500,14000,16000,18000,20000];
-      const _cntEl  = document.getElementById('vmu-slim-sj-count');
-      const _cntLbl = document.getElementById('vmu-slim-sj-count-val');
-      if (_cntEl) {
-        _cntEl.addEventListener('input', () => {
-          settings.slimSjCount = parseInt(_cntEl.value, 10);
-          if (_cntLbl) _cntLbl.textContent = String(settings.slimSjCount);
-        });
-        _cntEl.addEventListener('change', () => {
-          saveSettings();
-          if (settings.slimSjMode !== 1) return;
-          const target  = settings.slimSjCount;
-          const filters = settings.slimSjManualFilters || [];
-          const current = filters.length;
-          if (target > current) {
-            const used  = new Set(filters.map(f => f.freq));
-            const avail = _SJ_FREQ_POOL.filter(f => !used.has(f));
-            for (let n = 0; n < target - current; n++) {
-              const pool = avail.length > 0 ? avail : [..._SJ_FREQ_POOL];
-              const idx  = Math.floor(Math.random() * pool.length);
-              const freq = pool[idx];
-              if (avail.length > 0) avail.splice(idx, 1);
-              const att  = parseFloat((settings.slimSjAtt / 2 + Math.random() * (settings.slimSjAtt / 2)).toFixed(1));
-              filters.push({freq, att, q: 2.0});
-            }
-            settings.slimSjManualFilters = filters;
-            saveSettings();
-            rebuildSettingsPanel();
-          } else if (target < current) {
-            settings.slimSjManualFilters = filters.slice(0, target);
-            saveSettings();
-            rebuildSettingsPanel();
-          }
-        });
+    // Rows that depend on another choice: hidden (showIf) or greyed out (enableIf).
+    function refreshProcFields(op) {
+      const values = procParamValues(op);
+      for (const f of op.fields) {
+        const rowEl = procEl(`vmu-proc-f-${op.id}-${f.id}`);
+        if (!rowEl) continue;
+        if (f.showIf) rowEl.classList.toggle('vmu-sx-hidden', !f.showIf(values));
+        if (f.enableIf) rowEl.classList.toggle('vmu-row-disabled', !f.enableIf(values));
       }
     }
-    bindSlider('vmu-slim-sj-att', 'slimSjAtt', v => parseFloat(v), v => `${v} дБ`);
-    bindSlider('vmu-slim-rd-amount', 'slimRdAmount', v => parseInt(v,10), v => `${v} Гц`);
-    bindSlider('vmu-slim-dc-val', 'slimDcVal', v => parseInt(v,10) * 1e-6, v => v.toExponential(1));
-    bindSlider('vmu-slim-mp-cents', 'slimMpCents', v => parseFloat(v), v => `${v} ¢`);
-    bindSlider('vmu-slim-volume', 'slimVolume', v => parseInt(v,10), v => `${v}%`);
+    // Out-of-range numbers are marked at once instead of failing at upload.
+    function checkProcField(op, f) {
+      const id = `vmu-proc-p-${op.id}-${f.id}`;
+      const input = procEl(id);
+      if (!input || !['number', 'harmonics', 'bands', 'text'].includes(f.type)) return;
+      let error = '';
+      if (f.type !== 'text' || audioProc.ops[op.id]) {
+        try { procFieldValue(f, input.value); } catch (e) { error = e.message.replace(/^[^:]*:\s*/, ''); }
+      }
+      (procEl(id + '-box') || input).classList.toggle('vmu-proc-invalid', !!error);
+      input.title = error;
+      const hint = procEl(id + '-hint');
+      if (!hint) return;
+      if (f.ui === 'sjrows') hint.textContent = error;
+      else hint.classList.toggle('vmu-proc-invalid-text', !!error);
+    }
+    function setProcOp(id, on) {
+      audioProc.ops[id] = on;
+      const toggle = procEl('vmu-proc-op-tgl-' + id);
+      if (toggle) toggle.checked = on;
+      if (id === 'output_volume' && !on) {
+        const vol = procEl('vmu-proc-volume');
+        if (vol) { vol.value = 100; procEl('vmu-proc-volume-val').textContent = '100%'; }
+      }
+      saveAudioProc();
+      refreshDisabledGroups();
+    }
+    // Switching sub-tabs must not move the tab bar. A short tab («Проверка»)
+    // used to shrink the page: the scroll position got clamped and everything
+    // jumped. Every sub-tab is kept at least one screen tall, and a bar that is
+    // stuck at the top stays there, with the new tab opened from its start.
+    function showProcTab(tab) {
+      const scroller = procEl('vmu-sx-scroll');
+      const bar = procRoot.querySelector('.vmu-proc-tabbar');
+      if (scroller && bar && scroller.clientHeight) {
+        const pad = parseFloat(getComputedStyle(scroller).paddingBottom) || 0;
+        const gap = parseFloat(getComputedStyle(procRoot).rowGap) || 0;
+        procRoot.style.setProperty('--vmu-proc-sub-min', Math.max(0, scroller.clientHeight - bar.offsetHeight - gap - pad) + 'px');
+        const head = procEl('vmu-proc-head');
+        const stickAt = head.getBoundingClientRect().bottom - scroller.getBoundingClientRect().top + scroller.scrollTop +
+          gap + (parseFloat(getComputedStyle(bar).marginTop) || 0);
+        if (scroller.scrollTop > stickAt) scroller.scrollTop = stickAt;
+      }
+      procSubTab = tab;
+      procRoot.querySelectorAll('[role="tab"][data-vmu-proc-tab]').forEach(b => {
+        b.classList.toggle('active', b.dataset.vmuProcTab === tab);
+        b.setAttribute('aria-selected', String(b.dataset.vmuProcTab === tab));
+      });
+      procRoot.querySelectorAll('.vmu-proc-sub').forEach(sub => { sub.hidden = sub.dataset.vmuProcSub !== tab; });
+    }
+    // Tag changes are only applied when something differs from «keep everything».
+    function procSyncMeta() {
+      const m = audioProc.meta;
+      m.enabled = m.randomTitle || !m.preserveTags || m.cover !== 'keep' ||
+        Object.keys(PROC_META_FIELDS).some(id => (m.modes[id] || 'keep') !== 'keep');
+    }
+    // Writes a value into a parameter's control and into audioProc.params.
+    function procWriteField(op, f, value) {
+      const id = `vmu-proc-p-${op.id}-${f.id}`;
+      const input = procEl(id);
+      if (!input) return;
+      if (f.type === 'select') {
+        const values = f.values || f.options.map((_, i) => i);
+        const i = values.indexOf(value);
+        input.selectedIndex = i < 0 ? f.def : i;
+      } else if (f.type === 'boolean') input.checked = !!value;
+      else input.value = value;
+      const box = procEl(id + '-box');
+      if (f.ui === 'hms') {
+        const total = Math.max(0, Math.round(Number(value) || 0));
+        const part = k => box.querySelector(`[data-part="${k}"]`);
+        part('h').value = Math.floor(total / 3600); part('m').value = Math.floor(total % 3600 / 60); part('s').value = total % 60;
+      } else if (f.ui === 'harm3') {
+        const h = String(value).trim().split(/\s+/);
+        box.querySelectorAll('[data-part]').forEach((el, i) => { el.value = h[i] ?? ''; });
+      }
+      const stored = audioProc.params[op.id] ??= {};
+      stored[f.id] = f.type === 'select' ? (f.values?.[input.selectedIndex] ?? input.selectedIndex)
+        : f.type === 'boolean' ? !!value : String(input.value);
+      checkProcField(op, f);
+    }
 
-    const slimTag = document.getElementById('vmu-slim-tag');
-    if (slimTag) {
-      slimTag.addEventListener('change', () => {
-        settings.slimCommunityTag = slimTag.checked;
-        saveSettings();
-        document.getElementById('vmu-slim-tag-body')?.classList.toggle('vmu-row-disabled', !(settings.slimEnabled && slimTag.checked));
+    // ── notch constructor of «Спектральный джиттер» ──
+    function procSjSync({ rows = true, count = true } = {}) {
+      const stored = audioProc.params.spectral_jitter ??= {};
+      const text = procSjMode ? procSjSerialize(procSjRows) : '';
+      stored.spectral_jitter_manual_config = text;
+      procEl('vmu-proc-p-spectral_jitter-spectral_jitter_manual_config').value = text;
+      if (procSjMode && count && procSjRows.length) {
+        stored.spectral_jitter_count = String(procSjRows.length);
+        procEl('vmu-proc-p-spectral_jitter-spectral_jitter_count').value = procSjRows.length;
+        checkProcField(procSjOp, procSjField('spectral_jitter_count'));
+      }
+      if (rows) procEl('vmu-proc-sjrows').innerHTML = procSjRowsHtml(procSjRows);
+      checkProcField(procSjOp, procSjField('spectral_jitter_manual_config'));
+      saveAudioProc();
+      refreshProcSummary();
+    }
+    function procSjSetMode(mode) {
+      procSjMode = mode;
+      procEl('vmu-proc-sjmode').selectedIndex = mode;
+      procEl('vmu-proc-sjc').classList.toggle('vmu-sx-hidden', !mode);
+      if (mode && !procSjRows.length) procSjRows = PROC_SJ_PRESETS[0][1].map(r => [...r]);
+      procSjSync();
+    }
+    function procSjSetCount(target) {
+      const att = Number(procEl('vmu-proc-p-spectral_jitter-spectral_jitter_attenuation').value) || 15;
+      while (procSjRows.length < target) {
+        const used = new Set(procSjRows.map(r => Number(r[0])));
+        const free = PROC_SJ_POOL.filter(freq => !used.has(freq));
+        const pool = free.length ? free : PROC_SJ_POOL;
+        const level = Math.max(1, Math.round((att / 2 + Math.random() * att / 2) * 10) / 10);
+        procSjRows.push([pool[Math.floor(Math.random() * pool.length)], level, 2]);
+      }
+      procSjRows.length = Math.min(procSjRows.length, target);
+    }
+
+    if (procRoot) {
+      procRoot.querySelectorAll('select').forEach(select => vmuEnhanceSelect(select));
+      // A quick second click on a switch or a caption used to select the words
+      // under it, as a double click does. Text boxes keep their own selection.
+      procRoot.addEventListener('mousedown', e => {
+        if (e.detail > 1 && !e.target.closest('input[type="text"], input[type="number"], textarea, select')) e.preventDefault();
+      });
+      procRoot.addEventListener('change', e => {
+        if (e.target.matches('input[type="checkbox"]') && !document.activeElement?.matches('input[type="text"], input[type="number"], textarea')) {
+          getSelection()?.removeAllRanges();
+        }
+        // three boxes behind one value (h:m:s, h2/h3/h4)
+        const part = e.target.closest('[data-part]');
+        if (part) {
+          const box = part.closest('.vmu-proc-multi');
+          const hidden = box.querySelector('input[type="hidden"]');
+          const parts = [...box.querySelectorAll('[data-part]')];
+          hidden.value = parts[0].dataset.part === 'h'
+            ? String(parts.reduce((sum, el) => sum + (Number(el.value) || 0) * { h: 3600, m: 60, s: 1 }[el.dataset.part], 0))
+            : parts.map(el => el.value.trim()).join(' ');
+          hidden.dispatchEvent(new Event('change'));
+        }
+      });
+      procRoot.addEventListener('click', e => {
+        const tab = e.target.closest('[data-vmu-proc-tab]');
+        if (tab) { showProcTab(tab.dataset.vmuProcTab); return; }
+        const off = e.target.closest('[data-vmu-proc-off]');
+        if (off) { setProcOp(off.dataset.vmuProcOff, false); return; }
+        const jump = e.target.closest('[data-vmu-proc-jump]');
+        if (jump) {
+          const id = jump.dataset.vmuProcJump;
+          const block = procEl('vmu-proc-op-' + id) || (id === 'output_volume' ? procEl('vmu-proc-volume') : procEl('vmu-proc-op-tgl-' + id))?.closest('.vmu-sx-card');
+          showProcTab(procTabOf(id));
+          block?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+          block?.classList.remove('vmu-proc-flash');
+          void block?.offsetWidth;
+          block?.classList.add('vmu-proc-flash');
+          return;
+        }
+        const reset = e.target.closest('[data-vmu-proc-reset]');
+        if (reset) {
+          const op = PROC_OPS.find(item => item.id === reset.dataset.vmuProcReset);
+          for (const f of op.fields) {
+            if (f.ui === 'sjrows') {
+              procSjRows = PROC_SJ_PRESETS[0][1].map(r => [...r]);
+              procSjSetMode(0);
+              continue;
+            }
+            procWriteField(op, f, f.type === 'select' && f.values ? f.values[f.def] : f.def);
+          }
+          delete audioProc.params[op.id];
+          saveAudioProc();
+          refreshProcFields(op);
+          refreshProcSummary();
+          return;
+        }
+        const sjPreset = e.target.closest('[data-vmu-sj-preset]');
+        if (sjPreset) {
+          procSjRows = PROC_SJ_PRESETS[Number(sjPreset.dataset.vmuSjPreset)][1].map(r => [...r]);
+          procSjSetMode(1);
+          return;
+        }
+        const sjDel = e.target.closest('[data-vmu-sj-del]');
+        if (sjDel) { procSjRows.splice(Number(sjDel.dataset.vmuSjDel), 1); procSjSync(); return; }
+        if (e.target.closest('#vmu-proc-sjadd')) { procSjRows.push([1000, 15, 2]); procSjSync(); return; }
+        const fpj = e.target.closest('[data-vmu-fpj-preset]');
+        if (fpj) {
+          const op = PROC_OPS.find(item => item.id === 'fp_jitter');
+          const [, preset] = PROC_FPJ_PRESETS[Number(fpj.dataset.vmuFpjPreset)];
+          for (const f of op.fields) procWriteField(op, f, preset[f.id]);
+          refreshProcFields(op);
+          setProcOp('fp_jitter', true);
+        }
+      });
+      procEl('vmu-proc-clear').addEventListener('click', () => {
+        const active = PROC_OPS.filter(op => audioProc.ops[op.id]);
+        if (!active.length || !confirm(`Выключить все операции (${active.length})? Их параметры сохранятся.`)) return;
+        for (const op of active) setProcOp(op.id, false);
+      });
+      procEl('vmu-proc-sjmode')?.addEventListener('change', e => procSjSetMode(e.target.selectedIndex));
+      procEl('vmu-proc-sjrows')?.addEventListener('change', e => {
+        const input = e.target.closest('[data-sj-row]');
+        if (!input) return;
+        procSjRows[Number(input.dataset.sjRow)][Number(input.dataset.sjCol)] = input.value;
+        procSjSync({ rows: false, count: false });
+      });
+      procEl('vmu-proc-p-spectral_jitter-spectral_jitter_count')?.addEventListener('change', e => {
+        const target = Number(e.target.value);
+        if (!procSjMode || !Number.isInteger(target) || target < 1 || target > 50) return;
+        procSjSetCount(target);
+        procSjSync();
+      });
+      refreshProcSummary();
+    }
+    const _procEnabledEl = procEl('vmu-proc-enabled');
+    if (_procEnabledEl) {
+      _procEnabledEl.addEventListener('change', () => {
+        audioProc.enabled = _procEnabledEl.checked;
+        saveAudioProc();
+        refreshDisabledGroups();
       });
     }
-    const slimTagText = document.getElementById('vmu-slim-tag-text');
-    if (slimTagText) {
-      slimTagText.addEventListener('input', () => { settings.slimCommunityTagText = slimTagText.value; });
-      slimTagText.addEventListener('change', saveSettings);
+    function bindProcInput(id, update) {
+      const input = procEl(id);
+      input?.addEventListener('change', () => {
+        update(input);
+        saveAudioProc();
+        refreshProcSummary();
+      });
     }
+    function bindProcFile(role) {
+      const input = procEl('vmu-proc-file-' + role);
+      input?.addEventListener('change', () => {
+        if (!input.files.length) return;
+        procFiles[role] = input.files[0];
+        procEl('vmu-proc-file-name-' + role).textContent = procFiles[role].name;
+        input.value = '';
+        refreshProcSummary();
+      });
+    }
+    for (const op of PROC_OPS) {
+      bindProcInput('vmu-proc-op-tgl-' + op.id, input => {
+        audioProc.ops[op.id] = input.checked;
+        refreshDisabledGroups();
+      });
+      for (const field of op.fields) {
+        const id = `vmu-proc-p-${op.id}-${field.id}`;
+        bindProcInput(id, input => {
+          const values = audioProc.params[op.id] ??= {};
+          if (field.type === 'select') values[field.id] = field.values?.[input.selectedIndex] ?? input.selectedIndex;
+          else if (field.type === 'boolean') values[field.id] = input.checked;
+          else values[field.id] = input.value;
+          checkProcField(op, field);
+          refreshProcFields(op);
+        });
+        checkProcField(op, field);
+      }
+      if (op.needsFile) bindProcFile(op.id);
+    }
+    // the desktop's volume dial: 0–200 %, backed by the «output_volume» step
+    const procVolEl = procEl('vmu-proc-volume');
+    procVolEl?.addEventListener('input', () => { procEl('vmu-proc-volume-val').textContent = procVolEl.value + '%'; });
+    procVolEl?.addEventListener('change', () => {
+      const percent = Number(procVolEl.value);
+      (audioProc.params.output_volume ??= {}).output_volume = String(percent / 100);
+      audioProc.ops.output_volume = percent !== 100;
+      saveAudioProc();
+      refreshDisabledGroups();
+    });
+    bindProcInput('vmu-proc-quality', input => { audioProc.render.quality = PROC_QUALITY.values[input.selectedIndex]; });
+    bindProcInput('vmu-proc-lossless', input => { audioProc.render.lossless_intermediate = input.checked; });
+    bindProcInput('vmu-proc-reencode', input => { audioProc.render.reencode = input.checked; });
+    bindProcInput('vmu-proc-preserve-tags', input => { audioProc.meta.preserveTags = input.checked; procSyncMeta(); });
+    bindProcInput('vmu-proc-random-title', input => { audioProc.meta.randomTitle = input.checked; procSyncMeta(); });
+    for (const id of Object.keys(PROC_META_FIELDS)) {
+      bindProcInput('vmu-proc-meta-mode-' + id, input => {
+        const mode = ['keep', 'set', 'append', 'clear'][input.selectedIndex];
+        audioProc.meta.modes[id] = mode;
+        const text = procEl('vmu-proc-meta-' + id);
+        text.disabled = !(mode === 'set' || mode === 'append');
+        if (!text.disabled) text.focus({ preventScroll: true });
+        procSyncMeta();
+      });
+      bindProcInput('vmu-proc-meta-' + id, input => { audioProc.meta.fields[id] = input.value; });
+    }
+    bindProcInput('vmu-proc-cover', input => {
+      audioProc.meta.cover = ['keep', 'replace', 'remove'][input.selectedIndex];
+      procEl('vmu-proc-cover-picker').classList.toggle('is-off', audioProc.meta.cover !== 'replace');
+      procSyncMeta();
+    });
+    bindProcFile('cover');
+
+    const previewInput = procEl('vmu-proc-preview-source');
+    const previewName = procEl('vmu-proc-preview-name');
+    const previewRun = procEl('vmu-proc-preview-run');
+    const previewCancel = procEl('vmu-proc-preview-cancel');
+    const previewStatus = procEl('vmu-proc-preview-status');
+    const previewResult = procEl('vmu-proc-preview-result');
+    const previewBar = procEl('vmu-proc-preview-bar');
+    const previewJob = {};
+    const previewUrls = [];
+    let previewSource = null;
+    const clearPreview = () => {
+      previewResult.replaceChildren();
+      previewUrls.splice(0).forEach(url => URL.revokeObjectURL(url));
+    };
+    procPreviewCleanup = () => {
+      previewJob._cancelProc?.();
+      clearPreview();
+    };
+    previewInput?.addEventListener('change', () => {
+      if (!previewInput.files.length) return;
+      previewSource = previewInput.files[0];
+      previewName.textContent = previewSource.name;
+      previewInput.value = '';
+      previewStatus.textContent = '';
+      clearPreview();
+    });
+    previewCancel?.addEventListener('click', () => previewJob._cancelProc?.());
+    previewRun?.addEventListener('click', async () => {
+      clearPreview();
+      if (!previewSource) {
+        previewStatus.textContent = 'Сначала выберите аудиофайл.';
+        return;
+      }
+      // The check runs the current settings even while processing is off.
+      const snap = { ...structuredClone(audioProc), enabled: true, _files: { ...procFiles } };
+      const fill = previewBar.firstElementChild;
+      fill.style.width = '0%';
+      previewBar.hidden = false;
+      previewRun.disabled = true;
+      previewCancel.hidden = false;
+      previewStatus.classList.remove('is-error');
+      previewStatus.textContent = 'Обрабатываю…';
+      const started = performance.now();
+      try {
+        const result = await applyAudioProcessing(previewSource, snap, previewJob, pct => { fill.style.width = Math.round(pct * 100) + '%'; });
+        if (!previewResult.isConnected) return;
+        if (!result.file || result.file === previewSource) {
+          previewStatus.classList.toggle('is-error', !!result.error);
+          previewStatus.textContent = result.error || (result.cancelled ? 'Обработка отменена.' : 'Нечего делать: не включено ни одной операции, правок тегов или перекодирования.');
+          return;
+        }
+        for (const [title, file] of [['До', previewSource], ['После', result.file]]) {
+          const item = document.createElement('div');
+          item.className = 'vmu-proc-player';
+          const caption = document.createElement('span');
+          caption.textContent = title;
+          const player = document.createElement('audio');
+          player.controls = true;
+          player.preload = 'metadata';
+          player.src = URL.createObjectURL(file);
+          previewUrls.push(player.src);
+          item.append(caption, player);
+          previewResult.append(item);
+        }
+        const download = document.createElement('button');
+        download.type = 'button';
+        download.className = 'vmu-sx-btn';
+        download.textContent = 'Скачать результат';
+        download.addEventListener('click', () => downloadProcBlob(result.file, result.file.name));
+        previewResult.append(download);
+        const seconds = ((performance.now() - started) / 1000).toFixed(1).replace('.', ',');
+        previewStatus.textContent = `Готово за ${seconds} с. Размер: ${(result.file.size / 1048576).toFixed(1).replace('.', ',')} МБ.`;
+      } finally {
+        previewBar.hidden = true;
+        previewCancel.hidden = true;
+        previewRun.disabled = false;
+      }
+    });
+    procEl('vmu-proc-export')?.addEventListener('click', () => {
+      const data = JSON.stringify({ format: 'vmu-audio-processing', settings: audioProc }, null, 2);
+      downloadProcBlob(new Blob([data], { type: 'application/json' }), 'audio-processing.json');
+    });
+    procEl('vmu-proc-import-btn')?.addEventListener('click', () => {
+      const input = procEl('vmu-proc-import');
+      input.value = '';
+      input.click();
+    });
+    procEl('vmu-proc-import')?.addEventListener('change', async event => {
+      const input = event.target;
+      const file = input.files[0];
+      if (!file) return;
+      try {
+        audioProc = importDesktopAudioProc(JSON.parse((await file.text()).replace(/^﻿/, '')));
+        procFiles = {};
+        procSjRows = null;
+        procSjMode = null;
+        saveAudioProc();
+        rebuildSettingsPanel();
+        showProgressToast('Пресет обработки загружен', { id: 'vmu-proc-preset' });
+      } catch (error) {
+        input.value = '';
+        showProgressToast(`Не удалось загрузить пресет. ${error.message}`, { id: 'vmu-proc-preset', kind: 'error' });
+      }
+    });
 
   }
 
   function rebuildSettingsPanel() {
     const panel = document.getElementById('vmu-settings-panel');
     if (!panel) return;
+    procPreviewCleanup?.();
     const wasVisible = panel.style.display !== 'none';
     const newPanel = document.createElement('div');
     newPanel.innerHTML = buildSettingsPanel();
@@ -7461,7 +8271,10 @@
     if (tracker?.view.isConnected) {
       const row = tracker.rows[idx];
       if (!row || !NATIVE_UPLOAD_CANCELLABLE.has(row.state) || row.cancelRequested) return;
-      if (tracker.handedOff && row.state !== 'retry') {
+      if (NATIVE_UPLOAD_LOCAL.has(row.state)) {
+        row.state = 'cancelled';
+        row._cancelProc?.();
+      } else if (tracker.handedOff && row.state !== 'retry') {
         row.cancelRequested = true;
         window.postMessage({ type: 'VMU_CANCEL_UPLOAD', trackId: row.attemptId }, '*');
       } else {
@@ -7607,8 +8420,10 @@
   // again; the old code is untouched below, just unreachable.
   const NATIVE_HANDOFF_ONLY = true;
 
-  const NATIVE_UPLOAD_ACTIVE = new Set(['preparing', 'waiting', 'uploading', 'saving', 'retry']);
-  const NATIVE_UPLOAD_CANCELLABLE = new Set(['preparing', 'waiting', 'uploading', 'retry']);
+  // Stages that run in this browser before VK ever sees the file.
+  const NATIVE_UPLOAD_LOCAL = new Set(['preparing', 'converting', 'processing']);
+  const NATIVE_UPLOAD_ACTIVE = new Set([...NATIVE_UPLOAD_LOCAL, 'waiting', 'uploading', 'saving', 'retry']);
+  const NATIVE_UPLOAD_CANCELLABLE = new Set([...NATIVE_UPLOAD_LOCAL, 'waiting', 'uploading', 'retry']);
 
   function startNativeUploadTracker(files, retryPass) {
     const box = getUploadDialog();
@@ -7658,6 +8473,7 @@
   }
 
   function releaseNativeUploadTracker(tracker) {
+    for (const row of tracker.rows) row._cancelProc?.();
     clearTimeout(tracker.timer);
     clearTimeout(tracker.retryTimer);
     clearTimeout(tracker.closeTimer);
@@ -7668,10 +8484,22 @@
   function renderNativeUploadTracker(tracker) {
     if (tracker.workerBatchId) workerRememberUpload(tracker);
     const states = {
-      preparing: 'Подготовка', waiting: 'В очереди', uploading: 'Загружается',
-      saving: 'ВК сохраняет', done: 'Загружен', error: 'Ошибка', unconfirmed: 'Нет подтверждения',
+      preparing: 'Подготовка', converting: 'Конвертация в MP3', processing: 'Обработка',
+      waiting: 'В очереди', uploading: 'Загружается',
+      saving: 'ВК сохраняет', done: 'Загружен', error: 'Ошибка', proc_error: 'Ошибка обработки',
+      unconfirmed: 'Нет подтверждения',
       cancelled: 'Отменён', retry: 'Ждёт повтора',
     };
+    const withPct = (text, row) => row.progress == null ? text : `${text} · ${Math.round(row.progress * 100)}%`;
+    const statusText = row => {
+      if (row.cancelRequested) return 'Отмена…';
+      if (row.state === 'waiting' && tracker.handedOff) return 'Ждёт загрузки';
+      if (row.state === 'processing') return withPct(row.stageNote === 'convert' ? 'Обработка и конвертация' : states.processing, row);
+      if (row.state === 'converting') return withPct(states.converting, row);
+      if (row.state === 'uploading') return withPct(tracker.retryPass ? 'Повтор загрузки' : states.uploading, row);
+      return states[row.state];
+    };
+    const barStates = new Set(['uploading', 'saving', 'converting', 'processing']);
     for (const row of tracker.rows) {
       const el = row.element;
       const cancelling = String(!!row.cancelRequested);
@@ -7679,18 +8507,17 @@
         el.dataset.state = row.state;
         el.dataset.reason = row.reason;
         el.dataset.cancelling = cancelling;
-        const iconState = row.state === 'saving' ? 'uploading' :
+        const iconState = row.state === 'saving' || NATIVE_UPLOAD_LOCAL.has(row.state) ? 'uploading' :
           Object.hasOwn(STATUS_ICON, row.state) ? row.state : 'pending';
         el.className = `vmu-item vmu-${iconState}`;
         el.innerHTML = `<span class="vmu-icon"></span><span class="vmu-info">
           <span class="vmu-name"></span></span><span class="vmu-sz"></span>`;
         const icon = el.querySelector('.vmu-icon');
         const name = el.querySelector('.vmu-name');
-        name.textContent = row.file.name.replace(/\.mp3$/i, '');
+        name.textContent = row.file.name.replace(AUDIO_EXT_RE, '');
         name.title = row.file.name;
         const status = el.querySelector('.vmu-sz');
-        status.textContent = row.cancelRequested ? 'Отмена…' :
-          tracker.retryPass && row.state === 'uploading' ? 'Повтор загрузки…' : states[row.state];
+        status.textContent = statusText(row);
         if (row.reason) status.title = row.reason;
         if (row.state === 'error') {
           const marker = document.createElement('button');
@@ -7698,7 +8525,7 @@
           marker.className = 'vmu-icon vmu-track-error-tip';
           marker.innerHTML = STATUS_ICON.error;
           marker.dataset.vmuTip = row.reason;
-          marker.setAttribute('aria-label', `Ошибка: ${row.reason}`);
+          marker.setAttribute('aria-label', `\u041e\u0448\u0438\u0431\u043a\u0430: ${row.reason}`);
           const reason = document.createElement('span');
           reason.className = 'vmu-errmsg';
           reason.id = `vmu-upload-reason-${row.id.replace(':', '-')}`;
@@ -7712,6 +8539,31 @@
           });
           icon.replaceWith(marker);
           name.after(reason);
+        } else if (row.state === 'proc_error') {
+          icon.innerHTML = STATUS_ICON.error;
+          const procErrActions = document.createElement('div');
+          procErrActions.className = 'vmu-proc-error-actions';
+          const mkBtn = (label, action, svg) => {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'vmu-proc-action-btn';
+            b.dataset.idx = row.index;
+            b.dataset.action = action;
+            b.title = label;
+            b.setAttribute('aria-label', label);
+            b.innerHTML = svg;
+            return b;
+          };
+          const iconSvg = path => `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${path}</svg>`;
+          if (isMP3(row.origFile || row.file)) {
+            procErrActions.append(mkBtn('Загрузить оригинал', 'original', iconSvg('<path d="M12 16V5"/><path d="M7 10l5-5 5 5"/><path d="M5 19h14"/>')));
+          }
+          procErrActions.append(
+            mkBtn('Повторить обработку', 'retry', iconSvg('<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>')),
+            mkBtn('Пропустить', 'skip', iconSvg('<path d="M6 6l12 12M18 6L6 18"/>')),
+          );
+          if (row.reason) status.title = row.reason;
+          el.append(procErrActions);
         } else {
           icon.innerHTML = STATUS_ICON[iconState];
           icon.setAttribute('aria-hidden', 'true');
@@ -7727,13 +8579,18 @@
           button.disabled = !!row.cancelRequested;
           el.append(button);
         }
-        if (iconState === 'uploading') {
+        if (barStates.has(row.state)) {
           const bar = document.createElement('span');
           bar.className = 'vmu-progress';
           bar.setAttribute('role', 'progressbar');
           bar.setAttribute('aria-label', row.file.name);
           el.append(bar);
         }
+      }
+      const statusEl = el.querySelector('.vmu-sz');
+      if (statusEl && row.state !== 'proc_error') {
+        const text = statusText(row);
+        if (statusEl.textContent !== text) statusEl.textContent = text;
       }
       const bar = el.querySelector('.vmu-progress');
       if (bar) {
@@ -7745,7 +8602,7 @@
     }
     const active = tracker.rows.filter(row => NATIVE_UPLOAD_ACTIVE.has(row.state)).length;
     const done = tracker.rows.filter(row => row.state === 'done').length;
-    const errors = tracker.rows.filter(row => row.state === 'error').length;
+    const errors = tracker.rows.filter(row => row.state === 'error' || row.state === 'proc_error').length;
     const cancelled = tracker.rows.filter(row => row.state === 'cancelled').length;
     const unknown = tracker.rows.length - active - done - errors - cancelled;
     const parts = [`Файлов: ${tracker.rows.length}`];
@@ -8159,238 +9016,188 @@
     return out;
   }
 
-  async function applyAudioProcessing(file, onProgress) {
-    const buf = await file.arrayBuffer();
-    const originalBuf = buf.slice();
+  const PROC_CHUNK_SIZE = 256 * 1024;
 
-    const tmpCtx = new AudioContext();
-    let audioBuffer;
-    try {
-      audioBuffer = await tmpCtx.decodeAudioData(buf.slice());
-    } finally {
-      tmpCtx.close();
-    }
-
-    const channels = Math.min(audioBuffer.numberOfChannels, 2);
-    const sampleRate = audioBuffer.sampleRate;
-    const numSamples = audioBuffer.length;
-
-    const needsAudioPass = settings.slimSj || settings.slimVolume !== 100;
-    let renderedBuffer = audioBuffer;
-    if (needsAudioPass) {
-      const offCtx = new OfflineAudioContext(channels, numSamples, sampleRate);
-      const src = offCtx.createBufferSource();
-      src.buffer = audioBuffer;
-      let lastNode = src;
-
-      if (settings.slimVolume !== 100) {
-        const gain = offCtx.createGain();
-        gain.gain.value = settings.slimVolume / 100;
-        lastNode.connect(gain);
-        lastNode = gain;
+  async function sendFileViaPort(port, jobId, file, role, pendingAcks, stopped) {
+    const totalChunks = Math.max(1, Math.ceil(file.size / PROC_CHUNK_SIZE));
+    const extension = file.name.match(/\.[a-z0-9]+$/i)?.[0].toLowerCase();
+    for (let i = 0; i < totalChunks; i++) {
+      const chunk = new Uint8Array(await file.slice(i * PROC_CHUNK_SIZE, (i + 1) * PROC_CHUNK_SIZE).arrayBuffer());
+      if (stopped()) return false;
+      let bytes = '';
+      for (let j = 0; j < chunk.length; j += 8192) {
+        bytes += String.fromCharCode(...chunk.subarray(j, j + 8192));
       }
-
-      if (settings.slimSj) {
-        let filterDefs = [];
-        if (settings.slimSjMode === 1 && settings.slimSjManualFilters?.length > 0) {
-          filterDefs = settings.slimSjManualFilters.map(flt => ({
-            freq: flt.freq, att: flt.att, q: flt.q,
-          }));
-        } else {
-          const n = Math.max(1, settings.slimSjCount | 0);
-          const att = settings.slimSjAtt;
-          let freqs = null;
-          if (settings.slimSjAdaptive) {
-            freqs = findSpectralPeaks(audioBuffer.getChannelData(0), sampleRate, n);
-          }
-          if (!freqs) freqs = pickSpectralFreqs(SPECTRAL_FREQ_POOL, n, 0.5);
-          filterDefs = freqs.map(freq => ({
-            freq,
-            att: att / 2 + Math.random() * att / 2,
-            q: Math.max(0.8, Math.min(6.0, 2.0 + 0.4 * Math.log2(freq / 1000))) + (Math.random() * 0.4 - 0.2),
-          }));
-        }
-        const nFilters = filterDefs.length;
-        for (let fi = 0; fi < nFilters; fi++) {
-          const { freq, att, q } = filterDefs[fi];
-          if (freq > sampleRate / 2 - 200) continue;
-          const f = offCtx.createBiquadFilter();
-          f.type = 'peaking';
-          f.frequency.value = freq;
-          f.gain.value = -att;
-          f.Q.value = q;
-          if (settings.slimSjTemporal) {
-            const osc = offCtx.createOscillator();
-            osc.frequency.value = 0.15;
-            const phi = fi * 2 * Math.PI / nFilters;
-            osc.setPeriodicWave(offCtx.createPeriodicWave(
-              new Float32Array([0, Math.sin(phi)]),
-              new Float32Array([0, Math.cos(phi)])
-            ));
-            const modG = offCtx.createGain();
-            // Negative sign matches desktop: gain = -(att + 1.5*sin(...))
-            // Clamp depth so effective gain never exceeds -0.3 dB (mirrors desktop's min(-0.3, ...))
-            modG.gain.value = -Math.min(1.5, Math.max(0, att - 0.3));
-            osc.connect(modG);
-            modG.connect(f.gain);
-            osc.start(0);
-          }
-          lastNode.connect(f);
-          lastNode = f;
-          if (settings.slimSjBoost) {
-            const boostFreq = Math.min(Math.round(freq * 1.5), 20000);
-            if (boostFreq < sampleRate / 2 - 200) {
-              const bf = offCtx.createBiquadFilter();
-              bf.type = 'peaking';
-              bf.frequency.value = boostFreq;
-              bf.gain.value = 0.5;
-              bf.Q.value = Math.max(0.8, Math.min(6.0, 2.0 + 0.4 * Math.log2(boostFreq / 1000)));
-              lastNode.connect(bf);
-              lastNode = bf;
-            }
-          }
-        }
-      }
-
-      lastNode.connect(offCtx.destination);
-      src.start(0);
-      renderedBuffer = await offCtx.startRendering();
+      const received = new Promise(resolve => { pendingAcks.set(`${role}:${i}`, resolve); });
+      port.postMessage({ type: 'file_chunk', jobId, role, extension, chunkIndex: i, totalChunks, data: btoa(bytes), ack: true });
+      if (!await received) return false;
     }
-
-    if (onProgress) { onProgress(0.35); await new Promise(r => setTimeout(r, 0)); }
-
-    let leftF32 = renderedBuffer.getChannelData(0).slice();
-    let rightF32 = channels > 1 ? renderedBuffer.getChannelData(1).slice() : leftF32;
-    let encSampleRate = sampleRate;
-
-    if (settings.slimMp) {
-      let cents = settings.slimMpCents;
-      if (settings.slimMpRand && Math.random() < 0.5) cents = -cents;
-      const shiftedSr = Math.round(sampleRate * Math.pow(2, cents / 1200));
-      leftF32 = resampleLinear(leftF32, sampleRate, shiftedSr);
-      if (channels > 1) rightF32 = resampleLinear(rightF32, sampleRate, shiftedSr);
-      encSampleRate = sampleRate;
-    }
-
-    if (settings.slimRd) {
-      const drift = settings.slimRdAmount | 0;
-      const driftedSr = sampleRate + drift;
-      leftF32 = resampleLinear(leftF32, sampleRate, driftedSr);
-      if (channels > 1) rightF32 = resampleLinear(rightF32, sampleRate, driftedSr);
-      if (settings.slimRdVar) {
-        const wRate = 0.08 * 2 * Math.PI / driftedSr;
-        const depth = 0.002;
-        for (let i = 0; i < leftF32.length; i++) {
-          const mod = 1.0 + depth * Math.sin(i * wRate);
-          leftF32[i] *= mod;
-          if (channels > 1) rightF32[i] *= mod;
-        }
-      }
-    }
-
-    if (settings.slimSj && settings.slimSjNoise) {
-      for (let i = 0; i < leftF32.length; i++) {
-        leftF32[i] += 0.00145 * (Math.random() - 0.5) + 0.00075 * (Math.random() - 0.5);
-        if (channels > 1) rightF32[i] += 0.00145 * (Math.random() - 0.5) + 0.00075 * (Math.random() - 0.5);
-      }
-    }
-
-    if (settings.slimDc) {
-      const dcVal = settings.slimDcVal;
-      for (let i = 0; i < leftF32.length; i++) {
-        leftF32[i] += dcVal;
-        if (channels > 1) rightF32[i] += dcVal;
-      }
-    }
-
-    if (onProgress) { onProgress(0.65); await new Promise(r => setTimeout(r, 0)); }
-
-    const bitrate = settings.slimBitrate || 320;
-    const encoder = new lamejs.Mp3Encoder(channels, encSampleRate, bitrate);
-    const CHUNK = 1152;
-    const mp3Parts = [];
-    const totalSamples = leftF32.length;
-
-    for (let i = 0; i < totalSamples; i += CHUNK) {
-      const L = floatToInt16(leftF32.subarray(i, i + CHUNK));
-      const R = floatToInt16((channels > 1 ? rightF32 : leftF32).subarray(i, i + CHUNK));
-      const chunk = channels > 1 ? encoder.encodeBuffer(L, R) : encoder.encodeBuffer(L);
-      if (chunk.length > 0) mp3Parts.push(new Uint8Array(chunk));
-      if (onProgress && i % (CHUNK * 60) === 0) {
-        onProgress(0.65 + 0.3 * (i / totalSamples));
-        await new Promise(r => setTimeout(r, 0));
-      }
-    }
-    const tail = encoder.flush();
-    if (tail.length > 0) mp3Parts.push(new Uint8Array(tail));
-
-    const totalLen = mp3Parts.reduce((s, c) => s + c.length, 0);
-    let mp3Data = new Uint8Array(totalLen);
-    let off = 0;
-    for (const p of mp3Parts) { mp3Data.set(p, off); off += p.length; }
-
-    let id3Frames = [];
-    if (settings.slimPreserveMeta || settings.slimPreserveCover) {
-      try {
-        const origView = new DataView(originalBuf);
-        if (origView.getUint8(0) === 0x49 && origView.getUint8(1) === 0x44 && origView.getUint8(2) === 0x33) {
-          const origTagSize = ((origView.getUint8(6)&0x7f)<<21)|((origView.getUint8(7)&0x7f)<<14)|
-                              ((origView.getUint8(8)&0x7f)<<7)|(origView.getUint8(9)&0x7f);
-          const id3Version = origView.getUint8(3);
-          let pos = 10;
-          const origBytes = new Uint8Array(originalBuf);
-          while (pos + 10 < 10 + origTagSize) {
-            const fid = String.fromCharCode(origBytes[pos],origBytes[pos+1],origBytes[pos+2],origBytes[pos+3]);
-            const b4=origBytes[pos+4],b5=origBytes[pos+5],b6=origBytes[pos+6],b7=origBytes[pos+7];
-            const fsize = id3Version >= 4
-              ? ((b4&0x7f)<<21)|((b5&0x7f)<<14)|((b6&0x7f)<<7)|(b7&0x7f)
-              : (b4<<24)|(b5<<16)|(b6<<8)|b7;
-            if (fsize <= 0 || pos + 10 + fsize > 10 + origTagSize) break;
-            const frameData = origBytes.subarray(pos + 10, pos + 10 + fsize);
-            if (settings.slimPreserveMeta && fid !== 'TLEN' && fid !== 'APIC') {
-              id3Frames.push(rawID3Frame(fid, frameData));
-            }
-            if (settings.slimPreserveCover && fid === 'APIC') {
-              id3Frames.push(rawID3Frame(fid, frameData));
-            }
-            pos += 10 + fsize;
-          }
-        }
-      } catch (_) {}
-    }
-
-    if (settings.slimBd) {
-      const type = settings.slimBdType;
-      let fakeDurMs;
-      if (type === 0) fakeDurMs = Math.floor(Math.random() * (10*3600 - 3600) + 3600) * 1000;
-      else if (type === 1) fakeDurMs = Math.floor(Math.random() * 2901) + 100;
-      else if (type === 2) fakeDurMs = Math.floor(Math.random() * (120*60 - 60) + 60) * 1000;
-      else fakeDurMs = 16777215 * 1000;
-      id3Frames.push(makeID3Frame('TLEN', String(fakeDurMs)));
-    }
-
-    if (settings.slimCommunityTag && settings.slimCommunityTagText) {
-      id3Frames.push(makeID3Frame('TCOM', settings.slimCommunityTagText));
-    }
-
-    if (id3Frames.length > 0) {
-      let audioStart = 0;
-      if (mp3Data[0] === 0x49 && mp3Data[1] === 0x44 && mp3Data[2] === 0x33) {
-        const tagSize = ((mp3Data[6]&0x7f)<<21)|((mp3Data[7]&0x7f)<<14)|((mp3Data[8]&0x7f)<<7)|(mp3Data[9]&0x7f);
-        audioStart = 10 + tagSize;
-      }
-      const newTag = buildID3v2(id3Frames);
-      const combined = new Uint8Array(newTag.length + mp3Data.length - audioStart);
-      combined.set(newTag, 0);
-      combined.set(mp3Data.subarray(audioStart), newTag.length);
-      mp3Data = combined;
-    }
-
-    if (onProgress) onProgress(1);
-    return new File([mp3Data], file.name, { type: 'audio/mpeg' });
+    return true;
   }
 
-  function rawID3Frame(fid, data) {
+  function prepareAudioProcessing(snap) {
+    const inputs = {};
+    const steps = PROC_OPS.filter(op => snap.ops[op.id]).map(op => {
+      if (op.needsFile) {
+        const file = snap._files[op.id];
+        if (!file?.size) throw new Error(`${op.name}: выберите дополнительный аудиофайл`);
+        inputs[op.id] = file;
+      }
+      const params = {};
+      for (const field of op.fields) {
+        if (field.id === 'broken_custom_sec' && params.broken_type !== 4) continue;
+        try {
+          params[field.id] = procFieldValue(field, snap.params[op.id]?.[field.id]);
+        } catch (error) {
+          throw new Error(`${op.name} — ${error.message}`);
+        }
+      }
+      return { id: op.id, params };
+    });
+    const metadata = {};
+    const { reencode, ...config } = snap.render;
+    if (snap.meta.enabled) {
+      config.preserve_metadata = snap.meta.preserveTags;
+      config.preserve_cover = snap.meta.cover === 'keep';
+      config.rename_files = snap.meta.randomTitle === true;
+      for (const id of Object.keys(PROC_META_FIELDS)) {
+        const mode = snap.meta.modes[id];
+        if (mode === 'clear') metadata[id] = '';
+        if (mode === 'set' || mode === 'append') {
+          const value = snap.meta.fields[id];
+          if (!value?.trim()) continue; // как в десктопе: пустое поле тег не меняет
+          metadata[id] = value;
+          if (mode === 'append') metadata['_append_' + id] = true;
+        }
+      }
+      if (snap.meta.cover === 'replace') {
+        if (!snap._files.cover?.size) throw new Error('Выберите файл обложки');
+        inputs.cover = snap._files.cover;
+      }
+    }
+    const needed = steps.length || Object.keys(metadata).length || reencode || config.rename_files ||
+      config.preserve_metadata === false || config.preserve_cover === false;
+    return needed ? { steps, metadata, settings: config, inputs } : null;
+  }
+
+  // True when the enabled processing preset has anything to apply to a track.
+  function procHasWork(snap) {
+    if (!snap?.enabled) return false;
+    try { return !!prepareAudioProcessing(snap); } catch { return true; }
+  }
+
+  // convert: the file is not an MP3, so even without any processing it has to be re-encoded.
+  async function applyAudioProcessing(file, procSnap, row, onProgress, { convert = false } = {}) {
+    let request = null;
+    if (procSnap?.enabled) {
+      try { request = prepareAudioProcessing(procSnap); } catch (error) { return { error: error.message }; }
+    }
+    if (!request && convert) {
+      request = { steps: [], metadata: {}, settings: { quality: audioProc.render.quality || '320k' }, inputs: {} };
+    }
+    if (!request) return { file };
+    const { inputs, ...config } = request;
+
+    const jobId = crypto.randomUUID();
+    const pendingAcks = new Map();
+
+    return new Promise(resolve => {
+      let resolved = false;
+      let cancelTimer;
+      let resultChunks = [];
+
+      const done = result => {
+        if (resolved) return;
+        resolved = true;
+        clearTimeout(cancelTimer);
+        for (const ack of pendingAcks.values()) ack(false);
+        pendingAcks.clear();
+        if (row) delete row._cancelProc;
+        try { port.disconnect(); } catch {}
+        resolve(result);
+      };
+
+      let port;
+      try {
+        port = chrome.runtime.connect({ name: 'vmu-audio-proc' });
+      } catch (e) {
+        resolve({ error: String(e) });
+        return;
+      }
+
+      if (row) {
+        row._cancelProc = () => {
+          if (cancelTimer || resolved) return;
+          cancelTimer = setTimeout(() => done({ cancelled: true }), 7000);
+          for (const ack of pendingAcks.values()) ack(false);
+          pendingAcks.clear();
+          try { port.postMessage({ type: 'cancel', jobId }); } catch { done({ cancelled: true }); }
+        };
+      }
+
+      port.onDisconnect.addListener(() => {
+        if (!resolved) {
+          if (cancelTimer) { done({ cancelled: true }); return; }
+          const err = chrome.runtime.lastError?.message || 'Сеанс обработки в браузере завершился';
+          done({ error: err });
+        }
+      });
+
+      port.onMessage.addListener(async msg => {
+        if (resolved) return;
+        if (cancelTimer) {
+          if (['cancelled', 'error', 'result_done'].includes(msg.type)) done({ cancelled: true });
+          return;
+        }
+        switch (msg.type) {
+          case 'error':
+            done({ error: msg.message || '\u041e\u0448\u0438\u0431\u043a\u0430 \u043e\u0431\u0440\u0430\u0431\u043e\u0442\u043a\u0438' });
+            break;
+          case 'handshake_ok': {
+            try {
+              for (const [role, input] of Object.entries({ source: file, ...inputs })) {
+                if (!await sendFileViaPort(port, jobId, input, role, pendingAcks, () => resolved || cancelTimer)) return;
+              }
+              if (!resolved) port.postMessage({ type: 'process', jobId, ...config });
+            } catch (e) { done({ error: String(e) }); }
+            break;
+          }
+          case 'chunk_ack': {
+            const key = `${msg.role}:${msg.chunkIndex}`;
+            pendingAcks.get(key)?.(true);
+            pendingAcks.delete(key);
+            break;
+          }
+          case 'progress':
+            onProgress?.(msg.pct / 100);
+            break;
+          case 'result_chunk': {
+            const bytes = new Uint8Array(atob(msg.data).split('').map(ch => ch.charCodeAt(0)));
+            resultChunks[msg.chunkIndex] = bytes;
+            if (msg.chunkIndex < msg.totalChunks - 1) {
+              port.postMessage({ type: 'result_chunk_ack', jobId, chunkIndex: msg.chunkIndex });
+            }
+            break;
+          }
+          case 'result_done': {
+            const totalLen = resultChunks.reduce((s, ch) => s + ch.length, 0);
+            const output = new Uint8Array(totalLen);
+            let off = 0;
+            for (const ch of resultChunks) { output.set(ch, off); off += ch.length; }
+            done({ file: new File([output], file.name.replace(/\.[^.]+$/, '') + '.mp3', { type: 'audio/mpeg' }) });
+            break;
+          }
+          case 'cancelled':
+            done({ cancelled: true });
+            break;
+        }
+      });
+
+      try { port.postMessage({ type: 'handshake', version: 1 }); } catch (error) { done({ error: String(error) }); }
+    });
+  }
+
+    function rawID3Frame(fid, data) {
     const frame = new Uint8Array(10 + data.length);
     for (let i = 0; i < 4; i++) frame[i] = fid.charCodeAt(i);
     const s = data.length;
@@ -8456,6 +9263,7 @@
   async function handoffFilesNatively(files, retry = null, {
     autoPlaylist = settings.autoPlaylist, workerBatchId = retry?.workerBatchId,
   } = {}) {
+    await audioProcReady;
     if (nativeUploadTracker?.preparing || nativeUploadTracker?.rows.some(row => NATIVE_UPLOAD_ACTIVE.has(row.state))) return;
     const tracker = startNativeUploadTracker(files, !!retry);
     if (!tracker) return;
@@ -8469,7 +9277,7 @@
 
     let items = [];
     let batchItems = [];
-    const slimActive = !retry && settings.slimEnabled;
+    const procSnap = retry ? null : snapshotAudioProc();
     let slimIdx = 0;
     for (const f of files) {
       if (!tracker.box.isConnected) break;
@@ -8477,23 +9285,57 @@
       const row = tracker.rows[slimIdx];
       slimIdx++;
       if (row.state === 'cancelled') continue;
-      if (!isMP3(f) || !f.size || f.size > 200 * 1024 * 1024) {
+      if (!isAudioFile(f) || !f.size || f.size > 200 * 1024 * 1024) {
         row.state = 'error';
-        row.reason = !isMP3(f) ? 'Выберите файл MP3.' : !f.size ? 'Файл пуст.' : 'Размер файла превышает 200 МБ.';
+        row.reason = !isAudioFile(f) ? 'Это не аудиофайл.' : !f.size ? 'Файл пуст.' : 'Размер файла превышает 200 МБ.';
         renderNativeUploadTracker(tracker);
         continue;
       }
-      row.state = 'preparing';
-      renderNativeUploadTracker(tracker);
+      const setStage = (state, extra = {}) => {
+        row.state = state;
+        row.progress = null;
+        Object.assign(row, extra);
+        renderNativeUploadTracker(tracker);
+      };
+      const stageProgress = pct => {
+        const value = Math.max(0, Math.min(1, pct || 0));
+        if (row.progress != null && Math.abs(value - row.progress) < 0.01) return;
+        row.progress = value;
+        renderNativeUploadTracker(tracker);
+      };
+      const needsConvert = !retry && !isMP3(f);
+      const procRuns = !!procSnap && procHasWork(procSnap);
+      // A non-MP3 source goes through the processing job itself when processing is on (one encode),
+      // otherwise through a plain conversion first.
+      const convertFirst = needsConvert && !procRuns;
+      const procDoesConvert = needsConvert && procRuns;
+      if (convertFirst) {
+        setStage('converting', { stageNote: '' });
+        const converted = await applyAudioProcessing(f, null, row, stageProgress, { convert: true });
+        if (row.state === 'cancelled') continue;
+        if (converted.cancelled) { setStage('cancelled'); continue; }
+        if (converted.error || !converted.file?.size) {
+          setStage('error', { reason: 'Не удалось конвертировать в MP3: ' + (converted.error || 'пустой результат') });
+          continue;
+        }
+        if (converted.file.size > 200 * 1024 * 1024) {
+          setStage('error', { reason: 'После конвертации файл больше 200 МБ.' });
+          continue;
+        }
+        file = converted.file;
+      }
+      setStage('preparing');
       // Read unconditionally (not just under autoMeta) — auto-playlist needs
       // these tags for its title/description/track-order logic below even
       // when the user doesn't want tags rewritten into the file itself.
       let tags = retry?.items[row.index].tags || {};
-      if (!retry) {
-        try { tags = await readID3(f); } catch {}
+      if (!retry && !procDoesConvert) {
+        try { tags = await readID3(file); } catch {}
       }
       if (row.state === 'cancelled') continue;
-      if (!retry && settings.autoMeta) {
+      // Fills a missing artist/title in the MP3's own tags from the file name.
+      const fillTagsFromName = async () => {
+        if (retry || !settings.autoMeta) return;
         try {
           const artistSplit = splitTrailingTagJunk(tags.TPE1 || tags.TPE2);
           const titleSplit = splitTrailingTagJunk(tags.TIT2);
@@ -8504,7 +9346,7 @@
             const artist = hasArtist ? (tags.TPE1 || tags.TPE2) : joinWithJunk(parsed.artist, artistSplit.junk);
             const title = hasTitle ? tags.TIT2 : joinWithJunk(parsed.title, titleSplit.junk);
             if (artist || title) {
-              file = await patchID3(f, artist, title);
+              file = await patchID3(file, artist, title);
               // Keep `tags` in sync with what actually got embedded/uploaded.
               // runAutoPlaylist reads tags.TPE1/TIT2 straight off this object
               // for the playlist title AND for trackNames (what the edit
@@ -8518,12 +9360,31 @@
             }
           }
         } catch {}
-      }
+      };
+      if (!procDoesConvert) await fillTagsFromName();
       if (row.state === 'cancelled') continue;
-      if (slimActive) {
-        try {
-          file = await applyAudioProcessing(file);
-        } catch (e) { console.error('[VMU Slim] processing error:', e); }
+      if (procRuns) {
+        setStage('processing', { stageNote: procDoesConvert ? 'convert' : '' });
+        const procResult = await applyAudioProcessing(file, procSnap, row, stageProgress);
+        if (row.state === 'cancelled') continue;
+        if (procResult.cancelled) { setStage('cancelled'); continue; }
+        if (procResult.error) {
+          row.progress = null;
+          row.state = 'proc_error';
+          row.reason = procResult.error;
+          row.origFile = file;
+          row.procSnap = procSnap;
+          renderNativeUploadTracker(tracker);
+          continue;
+        }
+        if (procResult.file !== file) tags = await readID3(procResult.file);
+        file = procResult.file;
+        row.progress = null;
+        if (procDoesConvert) {
+          row.state = 'preparing';
+          renderNativeUploadTracker(tracker);
+          await fillTagsFromName();
+        }
       }
       if (row.state === 'cancelled') continue;
       try {
@@ -9368,6 +10229,7 @@
     }
     signal.throwIfAborted();
     if (isCatalog && location.pathname.startsWith('/audios')) {
+      expected ??= getPagePlaylistCount();
       const link = findSectionShowAll('Плейлисты');
       if (link) {
         link.click();
@@ -9419,7 +10281,9 @@
     let scrollScope;
     try {
       const stableLimit = isLibrary ? 35 : expected != null ? 20 : 10;
-      for (let attempt = 0; attempt < Math.max(240, Math.ceil((expected || 0) / 10) + 25) && stable < stableLimit; attempt++) {
+      // Каталог плейлистов приходит по 20 и в фоне тратит на порцию много проходов.
+      const attempts = Math.max(240, Math.ceil((expected || 0) / (isCatalog ? 1 : 10)) + 25);
+      for (let attempt = 0; attempt < attempts && stable < stableLimit; attempt++) {
         signal.throwIfAborted();
         restoreVkTestIds(true);
         if (!root.isConnected) {
@@ -11385,31 +12249,10 @@
     void restoreSnapshot();
   }
 
-  // Real button, inserted as a sibling into VK's own button group next to
-  // "Загрузить аудиозапись" (not a clone of VK's node — appending a fresh
-  // element into a container React already owns is the same safe pattern
-  // injectSingleDlBtn already uses elsewhere; cloning/mutating VK's own node
-  // risks React's reconciliation fighting us on the next re-render).
-  // Copies the upload button's OWN inline size (width/height/min-width/
-  // min-height — VK sets these directly on the element, not via the shared
-  // className our clones already copy) so a smaller icon glyph (16/20px vs
-  // VK's own 24px) still centers inside the same box height instead of the
-  // button shrinking to fit it — verified live: without this, icon-button
-  // midpoints were off by 2-4px against the native upload button.
-  function matchNativeButtonBox(btn, referenceBtn) {
-    const inlineStyle = referenceBtn.getAttribute('style');
-    if (inlineStyle) btn.setAttribute('style', inlineStyle);
-  }
-
-  // Where the extension's toolbar buttons go: the button group of VK's upload
-  // action. Two things made the buttons «sometimes not appear»:
-  //  1. every injector skipped itself when an element with its id existed ANYWHERE
-  //     on the page — but VK can keep a second, hidden copy of the toolbar (another
-  //     tab, a page it navigated away from), where the button had landed; the
-  //     visible toolbar then never got one. Now a button only counts when it sits
-  //     in the group that is actually on screen, a stray one elsewhere is dropped.
-  //  2. the settings and the SoundCloud buttons were created together behind a
-  //     check for the first one only, so a lost SoundCloud button never came back.
+  // The upload action of the catalog toolbar that is actually on screen. VK can
+  // keep a second, hidden copy of the toolbar (another tab, a page it navigated
+  // away from), so a visible one is preferred. The side panel below is shown only
+  // while there is one.
   function getToolbarAnchor() {
     const all = document.querySelectorAll('[data-testid="AudioCatalogUploadAudioAction"]');
     if (!all.length) return null;
@@ -11420,72 +12263,126 @@
     const group = uploadBtn.parentElement;
     return group ? { uploadBtn, group } : null;
   }
-  function toolbarBtnPresent(group, id) {
-    const el = document.getElementById(id);
-    if (!el) return false;
-    if (el.parentElement === group) return true;
-    el.remove(); // a leftover in a stale / hidden copy of the toolbar
-    return false;
+
+  // ─── Side panel ──────────────────────────────────────────────────────────────
+  // The upload / check mode switch and every catalog action the extension adds
+  // live in one narrow column that hangs to the right of the music column and,
+  // once the page scrolls, stays under VK's top bar. They used to be squeezed
+  // into VK's own toolbar next to «Загрузить аудиозапись» (and the mode switch
+  // was buried in the settings). The panel is shown only where that toolbar is
+  // on screen — the same pages the buttons used to appear on.
+  const DOCK_ICON_UPLOAD = `<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 12.5V3.5M6.5 7l3.5-3.5L13.5 7"/><path d="M3.5 12.5v2.5A1.5 1.5 0 0 0 5 16.5h10a1.5 1.5 0 0 0 1.5-1.5v-2.5"/></svg>`;
+  const DOCK_ICON_CHECK = `<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h9M3 9.5h9M3 14h5"/><path d="M11.5 14l2 2 3.5-4.5"/></svg>`;
+  // top to bottom; settings last, as in most tool columns
+  const DOCK_ORDER = ['vmu-bulkops-btn', 'vmu-plmake-btn', 'vmu-bulkalb-btn', 'vmu-plorder-btn', 'vmu-toolbar-sc-btn', 'vmu-toolbar-settings-btn'];
+  let _dockBgAt = -1e9;
+
+  function getVmuDock() {
+    const anchor = getToolbarAnchor();
+    let dock = document.getElementById('vmu-dock');
+    if (!anchor || !anchor.uploadBtn.getClientRects().length) {
+      if (dock && !dock.hidden) { dock.hidden = true; hideDlTooltip(); }
+      return null;
+    }
+    if (!dock) {
+      dock = document.createElement('div');
+      dock.id = 'vmu-dock';
+      dock.className = 'vmu-dock';
+      dock.setAttribute('role', 'toolbar');
+      dock.setAttribute('aria-orientation', 'vertical');
+      dock.setAttribute('aria-label', 'Инструменты расширения');
+      dock.innerHTML = `
+        <div class="vmu-dock-modes" role="group" aria-label="Режим работы">
+          <button type="button" class="vmu-dock-btn" data-vmu-mode="upload" data-vmu-tip="Режим «Загрузка»\nперетащенные файлы загружаются в VK">${DOCK_ICON_UPLOAD}</button>
+          <button type="button" class="vmu-dock-btn" data-vmu-mode="check" data-vmu-tip="Режим «Проверка»\nимена файлов сверяются с треками на странице, ничего не загружается">${DOCK_ICON_CHECK}</button>
+        </div>
+        <div class="vmu-dock-sep" aria-hidden="true"></div>
+        <div class="vmu-dock-actions"></div>`;
+      dock.querySelector('.vmu-dock-modes').addEventListener('click', e => {
+        const b = e.target.closest('[data-vmu-mode]');
+        if (b) setWorkMode(b.dataset.vmuMode);
+      });
+      document.body.appendChild(dock);
+    }
+    const mode = settings.workMode === 'check' ? 'check' : 'upload';
+    for (const b of dock.querySelectorAll('[data-vmu-mode]')) {
+      const on = b.dataset.vmuMode === mode;
+      if (b.classList.contains('active') !== on) b.classList.toggle('active', on);
+      if (b.getAttribute('aria-pressed') !== String(on)) b.setAttribute('aria-pressed', String(on));
+    }
+    // the card colour of the column it sits beside (theme / VK build follow)
+    const now = performance.now();
+    if (now - _dockBgAt > 2000) {
+      _dockBgAt = now;
+      const card = anchor.group.closest('section');
+      const bg = card ? getComputedStyle(card).backgroundColor : '';
+      if (bg && bg !== 'rgba(0, 0, 0, 0)' && dock.style.getPropertyValue('--vmu-dock-bg') !== bg) dock.style.setProperty('--vmu-dock-bg', bg);
+    }
+    if (dock.hidden) dock.hidden = false;
+    queueDockPlace();
+    return dock;
+  }
+
+  let _dockQueued = false;
+  function queueDockPlace() {
+    if (_dockQueued) return;
+    _dockQueued = true;
+    requestAnimationFrame(() => { _dockQueued = false; placeVmuDock(); });
+  }
+  function placeVmuDock() {
+    const dock = document.getElementById('vmu-dock');
+    if (!dock || dock.hidden) return;
+    const anchor = getToolbarAnchor();
+    const col = anchor && (anchor.group.closest('[data-testid="AudioCatalog_Header"]') || anchor.group.closest('section'));
+    if (!col) return;
+    const cr = col.getBoundingClientRect();
+    const topBar = pinQuery('dockTopBar', '[class*="vkuiFixedLayout"]');
+    const barBottom = topBar ? topBar.getBoundingClientRect().bottom : 48;
+    const w = dock.offsetWidth;
+    // beside the column; on a window too narrow for that, over its right edge
+    let left = cr.right + 12;
+    if (left + w > window.innerWidth - 8) left = Math.max(8, cr.right - w - 8);
+    // level with the card the toolbar is in, then held under the top bar
+    const top = Math.max(barBottom + 12, cr.top);
+    const l = Math.round(left) + 'px', t = Math.round(top) + 'px';
+    if (dock.style.left !== l) dock.style.left = l;
+    if (dock.style.top !== t) dock.style.top = t;
+  }
+  window.addEventListener('scroll', () => { if (document.getElementById('vmu-dock')) queueDockPlace(); }, { passive: true });
+  window.addEventListener('resize', () => { if (document.getElementById('vmu-dock')) queueDockPlace(); });
+
+  function dockButton(id, tip, icon, onClick) {
+    const dock = getVmuDock();
+    if (!dock) return null;
+    const box = dock.querySelector('.vmu-dock-actions');
+    // a copy left in VK's toolbar by an older build of this file
+    for (const el of document.querySelectorAll('[id="' + id + '"]')) if (el.parentElement !== box) el.remove();
+    if (document.getElementById(id)) return null;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.id = id;
+    btn.className = 'vmu-dock-btn';
+    btn.setAttribute('aria-label', tip);
+    btn.setAttribute('data-vmu-tip', tip);
+    btn.innerHTML = icon;
+    btn.addEventListener('click', () => { hideDlTooltip(); onClick(); });
+    const rank = DOCK_ORDER.indexOf(id);
+    const next = [...box.children].find(c => DOCK_ORDER.indexOf(c.id) > rank);
+    box.insertBefore(btn, next || null);
+    return btn;
   }
 
   function injectBulkOpsButton() {
-    const anchor = getToolbarAnchor();
-    if (!anchor) return;
-    const { uploadBtn, group } = anchor;
-    if (toolbarBtnPresent(group, 'vmu-bulkops-btn')) return;
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.id = 'vmu-bulkops-btn';
-    btn.className = uploadBtn.className;
-    matchNativeButtonBox(btn, uploadBtn);
-    btn.setAttribute('aria-label', 'Массовые операции');
-    btn.setAttribute('data-vmu-tip', 'Массовые операции');
-    btn.innerHTML = `<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h14M3 10h10M3 14h6"/></svg>`;
-    btn.addEventListener('click', () => {
-      hideDlTooltip();
-      openBulkOpsPanel();
-    });
-    group.insertBefore(btn, uploadBtn);
+    dockButton('vmu-bulkops-btn', 'Массовые операции', `<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h14M3 10h10M3 14h6"/></svg>`, openBulkOpsPanel);
   }
 
-  // Settings and SoundCloud-download were previously only reachable from
-  // inside VK's own upload dialog (its header gear/SC icons). These toolbar
-  // buttons sit right next to the catalog's own upload button instead, one
-  // click away, and open their own standalone draggable modals (toggleSettings
-  // / toggleSoundCloud) — no upload dialog involved at all anymore.
+  // Settings and SoundCloud / Deezer download open their own standalone
+  // draggable modals (toggleSettings / toggleSoundCloud).
   function injectToolbarSettingsButtons() {
-    const anchor = getToolbarAnchor();
-    if (!anchor) return;
-    const { uploadBtn, group } = anchor;
-    const haveGear = toolbarBtnPresent(group, 'vmu-toolbar-settings-btn');
-    const haveSc = toolbarBtnPresent(group, 'vmu-toolbar-sc-btn');
-    if (haveGear && haveSc) return;
-    let gearBtn = haveGear ? document.getElementById('vmu-toolbar-settings-btn') : null;
-    if (!haveGear) gearBtn = document.createElement('button');
-    if (!haveGear) {
-    gearBtn.type = 'button';
-    gearBtn.id = 'vmu-toolbar-settings-btn';
-    gearBtn.className = uploadBtn.className;
-    matchNativeButtonBox(gearBtn, uploadBtn);
-    gearBtn.setAttribute('aria-label', 'Настройки');
-    gearBtn.setAttribute('data-vmu-tip', 'Настройки');
-    gearBtn.innerHTML = ICON_SETTINGS;
-    gearBtn.addEventListener('click', () => { hideDlTooltip(); toggleSettings(); });
-    group.insertBefore(gearBtn, uploadBtn);
-    }
-
-    if (haveSc) return;
-    const scBtn = document.createElement('button');
-    scBtn.type = 'button';
-    scBtn.id = 'vmu-toolbar-sc-btn';
-    scBtn.className = uploadBtn.className;
-    matchNativeButtonBox(scBtn, uploadBtn);
-    scBtn.setAttribute('aria-label', 'Скачать с SoundCloud или Deezer');
-    scBtn.setAttribute('data-vmu-tip', 'Скачать с SoundCloud или Deezer');
-    scBtn.innerHTML = ICON_SOUNDCLOUD;
-    scBtn.addEventListener('click', () => { hideDlTooltip(); toggleSoundCloud(); });
-    group.insertBefore(scBtn, gearBtn);
+    dockButton('vmu-toolbar-sc-btn', 'Скачать с SoundCloud или Deezer', ICON_SOUNDCLOUD, toggleSoundCloud);
+    dockButton('vmu-toolbar-settings-btn', 'Настройки', ICON_SETTINGS, toggleSettings);
   }
+
 
   // ─── Playlist from local files ───────────────────────────────────────────────
   // "Плейлист из файлов": the user picks MP3s from their PC and — without
@@ -11582,21 +12479,9 @@
   }
 
   function injectPlaylistMakerButton() {
-    const anchor = getToolbarAnchor();
-    if (!anchor) return;
-    const { uploadBtn, group } = anchor;
-    if (toolbarBtnPresent(group, 'vmu-plmake-btn')) return;
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.id = 'vmu-plmake-btn';
-    btn.className = uploadBtn.className;
-    matchNativeButtonBox(btn, uploadBtn);
-    btn.setAttribute('aria-label', 'Плейлист из файлов');
-    btn.setAttribute('data-vmu-tip', 'Плейлист из файлов');
-    btn.innerHTML = `<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h10M3 9h10M3 13h6"/><path d="M15 11v5M12.5 13.5h5"/></svg>`;
-    btn.addEventListener('click', () => { hideDlTooltip(); openPlaylistMakerPanel(); });
-    group.insertBefore(btn, document.getElementById('vmu-bulkops-btn') || uploadBtn);
+    dockButton('vmu-plmake-btn', 'Плейлист из файлов', `<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h10M3 9h10M3 13h6"/><path d="M15 11v5M12.5 13.5h5"/></svg>`, openPlaylistMakerPanel);
   }
+
 
   function openPlaylistMakerPanel() {
     syncVmuTheme();
@@ -12282,21 +13167,9 @@
   function closeBulkAlbumsPanel() { document.getElementById('vmu-bulkalb-panel')?.remove(); }
 
   function injectBulkAlbumsButton() {
-    const anchor = getToolbarAnchor();
-    if (!anchor) return;
-    const { uploadBtn, group } = anchor;
-    if (toolbarBtnPresent(group, 'vmu-bulkalb-btn')) return;
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.id = 'vmu-bulkalb-btn';
-    btn.className = uploadBtn.className;
-    matchNativeButtonBox(btn, uploadBtn);
-    btn.setAttribute('aria-label', 'Альбомы с диска');
-    btn.setAttribute('data-vmu-tip', 'Альбомы с диска');
-    btn.innerHTML = `<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6.5V15a1.5 1.5 0 0 0 1.5 1.5h12A1.5 1.5 0 0 0 17.5 15V7.5a1.5 1.5 0 0 0-1.5-1.5H9.5L8 4H4a1.5 1.5 0 0 0-1.5 1.5z"/><path d="M10 13.5V9M8 11l2-2 2 2"/></svg>`;
-    btn.addEventListener('click', () => { hideDlTooltip(); openBulkAlbumsPanel(); });
-    group.insertBefore(btn, document.getElementById('vmu-plmake-btn') || uploadBtn);
+    dockButton('vmu-bulkalb-btn', 'Альбомы с диска', `<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6.5V15a1.5 1.5 0 0 0 1.5 1.5h12A1.5 1.5 0 0 0 17.5 15V7.5a1.5 1.5 0 0 0-1.5-1.5H9.5L8 4H4a1.5 1.5 0 0 0-1.5 1.5z"/><path d="M10 13.5V9M8 11l2-2 2 2"/></svg>`, openBulkAlbumsPanel);
   }
+
 
   async function openBulkAlbumsPanel() {
     syncVmuTheme();
@@ -12348,8 +13221,7 @@
           <div class="vmu-plc-row">
             <span class="vmu-plc-label" id="vmu-bulkalb-summary">Альбомы</span>
             <span class="vmu-plc-range">
-              <button type="button" id="vmu-bulkalb-all" class="vmu-plc-link">Выбрать всё</button>
-              <button type="button" id="vmu-bulkalb-none" class="vmu-plc-link">Снять всё</button>
+              <button type="button" id="vmu-bulkalb-all" class="vmu-plc-link" hidden>Выбрать всё</button>
             </span>
           </div>
           <div class="vmu-bulkalb-tree" id="vmu-bulkalb-tree"></div>
@@ -12400,6 +13272,9 @@
       const picked = albums.filter(a => a.checked.size).length;
       countEl.textContent = albums.length ? `Выбрано: ${n} ${plcPlural(n, 'трек', 'трека', 'треков')} в ${picked} ${plcPlural(picked, 'альбоме', 'альбомах', 'альбомах')}` : '';
       summaryEl.textContent = albums.length ? `Альбомы: ${albums.length}` : 'Альбомы';
+      const allBtn = $('#vmu-bulkalb-all');
+      allBtn.hidden = !albums.length;
+      allBtn.textContent = bulkalbAllPicked() ? 'Снять всё' : 'Выбрать всё';
       goBtn.disabled = busy || !n;
       const left = Math.max(0, BULKALB_SESSION_LIMIT - session.count);
       goBtn.textContent = n > left && left > 0 ? `Залить (${left} сейчас)` : 'Залить';
@@ -12467,14 +13342,11 @@
       a.open = !a.open;
       renderTree();
     });
+    function bulkalbAllPicked() { return albums.length > 0 && albums.every(a => a.checked.size === a.items.length); }
     $('#vmu-bulkalb-all').addEventListener('click', () => {
       if (busy) return;
-      for (const a of albums) a.checked = new Set(a.items.map((_, i) => i));
-      renderTree();
-    });
-    $('#vmu-bulkalb-none').addEventListener('click', () => {
-      if (busy) return;
-      for (const a of albums) a.checked = new Set();
+      const pick = !bulkalbAllPicked();
+      for (const a of albums) a.checked = pick ? new Set(a.items.map((_, i) => i)) : new Set();
       renderTree();
     });
 
@@ -12735,10 +13607,12 @@
   // transport handoffFilesNatively uses (VK_HANDOFF_FILES → the dialog's own
   // input), with the same per-file preparation (filename→ID3 patch under
   // «Авто-метаданные», then the Slim processing chain when it's on).
-  async function bulkalbUploadFiles(files, onStep) {
+  async function bulkalbUploadFiles(files, onStep, beforeHandoff) {
+    await audioProcReady;
     const items = [];
-    const slim = settings.slimEnabled;
-    if (slim) showProcessingUI(files.length);
+    const updatedTags = [];
+    const _bProc = snapshotAudioProc();
+    if (_bProc) showProcessingUI(files.length);
     try {
       for (let i = 0; i < files.length; i++) {
         let file = files[i];
@@ -12758,18 +13632,24 @@
             }
           } catch {}
         }
-        if (slim) {
-          try {
-            updateProcessingUI(file.name, i + 1, files.length, 0);
-            file = await applyAudioProcessing(file, pct => updateProcessingUI(file.name, i + 1, files.length, pct));
-          } catch (err) { console.error('[VMU Slim] processing error:', err); }
+        if (_bProc) {
+          updateProcessingUI(file.name, i + 1, files.length, 0);
+          const result = await applyAudioProcessing(file, _bProc, null,
+            pct => updateProcessingUI(file.name, i + 1, files.length, pct));
+          if (!result.file) throw new Error(`«${file.name}»: ${result.error || 'обработка отменена'}`);
+          if (result.file !== file) {
+            const tags = await readID3(result.file);
+            updatedTags[i] = { tags, entry: await fileToCheckEntry(result.file, tags) };
+          }
+          file = result.file;
         }
         items.push({ name: file.name, mimeType: file.type || 'audio/mpeg', buffer: await file.arrayBuffer() });
       }
     } finally {
-      if (slim) hideProcessingUI();
+      if (_bProc) hideProcessingUI();
     }
     if (!await bulkalbOpenUploadDialog()) throw new Error('Не удалось открыть диалог загрузки VK');
+    await beforeHandoff(updatedTags);
     return new Promise(resolve => {
       const h = e => {
         if (e.source !== window || e.data?.type !== 'VK_HANDOFF_DISPATCHED' || e.data.batchId) return;
@@ -12883,16 +13763,6 @@
       }
       const batch = todo.slice(0, left);
 
-      // Marked BEFORE anything is sent: a reload between the hand-off and the
-      // confirmation must never cause a second copy of these tracks.
-      album.stage = 'uploading';
-      album.startCount = getPageTrackCount();
-      album.sentCount = batch.length;
-      for (const t of batch) t.sent = true;
-      await bulkalbSaveState(state);
-      await bulkalbBumpSession(batch.length);
-      for (let i = 0; i < batch.length; i++) bumpTodayUploadCount();
-
       const files = [];
       for (const t of batch) {
         const blob = await bulkalbGetBlob(t.fileKey);
@@ -12903,7 +13773,19 @@
       }
       bulkalbRenderProgress(state, `«${album.title}»: готовлю ${batch.length} ${plcPlural(batch.length, 'файл', 'файла', 'файлов')}…`);
       const sent = await bulkalbUploadFiles(files, (i, n, name) =>
-        bulkalbRenderProgress(state, `«${album.title}»: ${i + 1} из ${n} — ${name}`));
+        bulkalbRenderProgress(state, `«${album.title}»: ${i + 1} из ${n} — ${name}`), async updatedTags => {
+        // Record the attempt after local processing and before dispatch.
+        album.stage = 'uploading';
+        album.startCount = getPageTrackCount();
+        album.sentCount = batch.length;
+        for (const [index, track] of batch.entries()) {
+          if (updatedTags[index]) Object.assign(track, updatedTags[index]);
+          track.sent = true;
+        }
+        await bulkalbSaveState(state);
+        await bulkalbBumpSession(batch.length);
+        for (let i = 0; i < batch.length; i++) bumpTodayUploadCount();
+      });
       if (!sent) throw new Error('VK не принял файлы (диалог загрузки не отдал свой input)');
 
       bulkalbRenderProgress(state, `«${album.title}»: жду подтверждения загрузки…`);
@@ -13133,21 +14015,9 @@
   }
 
   function injectPlaylistOrderButton() {
-    const anchor = getToolbarAnchor();
-    if (!anchor) return;
-    const { uploadBtn, group } = anchor;
-    if (toolbarBtnPresent(group, 'vmu-plorder-btn')) return;
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.id = 'vmu-plorder-btn';
-    btn.className = uploadBtn.className;
-    matchNativeButtonBox(btn, uploadBtn);
-    btn.setAttribute('aria-label', 'Порядок плейлистов');
-    btn.setAttribute('data-vmu-tip', 'Порядок плейлистов');
-    btn.innerHTML = `<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3v14M3.5 5.5L6 3l2.5 2.5M3.5 14.5L6 17l2.5-2.5"/><path d="M12 6h5M12 10h5M12 14h5"/></svg>`;
-    btn.addEventListener('click', () => { hideDlTooltip(); openPlaylistOrderPanel(); });
-    group.insertBefore(btn, document.getElementById('vmu-plmake-btn') || document.getElementById('vmu-bulkops-btn') || uploadBtn);
+    dockButton('vmu-plorder-btn', 'Порядок плейлистов', `<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3v14M3.5 5.5L6 3l2.5 2.5M3.5 14.5L6 17l2.5-2.5"/><path d="M12 6h5M12 10h5M12 14h5"/></svg>`, openPlaylistOrderPanel);
   }
+
 
   function openPlaylistOrderPanel() {
     syncVmuTheme();
@@ -14908,7 +15778,7 @@
     wrap.id = 'vmu-embedded';
     const isCheck = settings.workMode === 'check';
     const dzLabel = isCheck ? 'Перетащите MP3 для проверки' : 'Файлы для загрузки';
-    const dzHint = isCheck ? 'Имена файлов будут сверены с треками на странице' : 'Перетащите MP3 сюда. До 200 МБ на файл.';
+    const dzHint = isCheck ? 'Имена файлов будут сверены с треками на странице' : 'Перетащите MP3 или любой другой аудиоформат — он будет конвертирован в MP3. До 200 МБ на файл.';
     // Own header (title + ✕) is only rendered when the dialog has no native
     // header we could keep — otherwise the native title and close button
     // stay as-is. Settings/SoundCloud used to live here too (gear + SC icon
@@ -14932,7 +15802,7 @@
           ${ICON_UPLOAD}
           Выбрать файлы
         </button>
-        <input type="file" id="vmu-input" accept=".mp3,audio/mpeg" multiple>
+        <input type="file" id="vmu-input" accept="${UPLOAD_ACCEPT}" multiple>
       </div>
 
       <div id="vmu-list"></div>
@@ -15118,11 +15988,67 @@
       e.target.value = '';
     });
 
+    async function _retryProcErrorRow(rowIdx, action) {
+      const tracker = nativeUploadTracker;
+      if (!tracker) return;
+      const row = tracker.rows[rowIdx];
+      if (!row || row.state !== 'proc_error') return;
+      if (action === 'skip') {
+        row.state = 'cancelled';
+        renderNativeUploadTracker(tracker);
+        return;
+      }
+      row.state = action === 'retry' ? 'processing' : 'preparing';
+      row.stageNote = !isMP3(row.origFile) ? 'convert' : '';
+      row.progress = null;
+      row.reason = '';
+      renderNativeUploadTracker(tracker);
+      let file = row.origFile;
+      if (action === 'retry') {
+        const procSnap = { ...row.procSnap, _files: { ...procFiles, ...row.procSnap._files } };
+        const procResult = await applyAudioProcessing(row.origFile, procSnap, row, pct => {
+          if (row.state !== 'processing' || (row.progress != null && Math.abs(pct - row.progress) < 0.01)) return;
+          row.progress = pct;
+          renderNativeUploadTracker(tracker);
+        });
+        row.progress = null;
+        if (procResult.cancelled) { row.state = 'cancelled'; renderNativeUploadTracker(tracker); return; }
+        if (procResult.error) {
+          row.state = 'proc_error';
+          row.reason = procResult.error;
+          renderNativeUploadTracker(tracker);
+          return;
+        }
+        row.procSnap = procSnap;
+        file = procResult.file;
+      }
+      try {
+        const buffer = await file.arrayBuffer();
+        if (row.state === 'cancelled' || nativeUploadTracker !== tracker) return;
+        row.tags = await readID3(file);
+        if (row.state === 'cancelled' || nativeUploadTracker !== tracker) return;
+        row.transferName = file.name;
+        row.retryFile = file;
+        row.state = 'waiting';
+        renderNativeUploadTracker(tracker);
+        const item = { name: file.name, mimeType: file.type || 'audio/mpeg', buffer, trackId: row.id };
+        tracker.handedOff = true;
+        resetUploadTrackerDeadline(tracker);
+        window.postMessage({ type: 'VK_HANDOFF_FILES', items: [item] }, '*', [buffer]);
+      } catch {
+        row.state = 'error';
+        row.reason = '\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u043f\u0440\u043e\u0447\u0438\u0442\u0430\u0442\u044c \u0444\u0430\u0439\u043b.';
+        renderNativeUploadTracker(tracker);
+      }
+    }
+
     document.getElementById('vmu-list')?.addEventListener('click', e => {
       const retryBtn = e.target.closest('.vmu-retry-btn');
       if (retryBtn) { retryOne(parseInt(retryBtn.dataset.idx, 10)); return; }
       const cancelBtn = e.target.closest('.vmu-cancel-btn');
       if (cancelBtn) { cancelOne(parseInt(cancelBtn.dataset.idx, 10)); return; }
+      const procBtn = e.target.closest('.vmu-proc-action-btn');
+      if (procBtn) { _retryProcErrorRow(parseInt(procBtn.dataset.idx, 10), procBtn.dataset.action); return; }
     });
 
     // The side action buttons live in a floating panel outside the popup; its
@@ -15335,8 +16261,10 @@
     }
   }
 
-  // Per-trackId HLS progress callbacks registered by downloadSingleTrack
+  // Per-trackId progress callbacks registered by soloDlRun (single-track
+  // downloads): HLS segments, and loaded/total bytes of a direct mp3
   const hlsProgressHandlers = new Map();
+  const fetchProgressHandlers = new Map();
 
   const ICON_DUPES_SCAN = `<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="3" width="10" height="10" rx="2"/><path d="M3 7a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2v-2"/></svg>`;
   const ICON_DUPES_STOP = `<svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor"><rect x="5" y="5" width="10" height="10" rx="1.5"/></svg>`;
@@ -15936,7 +16864,6 @@
   // ─── Single-track download on hover ──────────────────────────────────────────
 
   const ICON_DL_SINGLE = `<svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor"><path d="M10 2.5a.75.75 0 0 1 .75.75v8.19l2.72-2.72a.75.75 0 1 1 1.06 1.06l-4 4a.75.75 0 0 1-1.06 0l-4-4a.75.75 0 0 1 1.06-1.06l2.72 2.72V3.25A.75.75 0 0 1 10 2.5zM3.5 14.25a.75.75 0 0 1 .75.75v1.5h11.5V15a.75.75 0 0 1 1.5 0v2.25a.75.75 0 0 1-.75.75H3.5a.75.75 0 0 1-.75-.75V15a.75.75 0 0 1 .75-.75z"/></svg>`;
-  const ICON_DL_STOP = `<svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor"><rect x="5.5" y="5.5" width="9" height="9" rx="1.5"/></svg>`;
 
   function getTrackDataFromRow(row) {
     // New VK: data stamped by injected.js (React fiber is not visible from the isolated world)
@@ -15970,87 +16897,618 @@
     return null;
   }
 
-  async function downloadSingleTrack(track, btnEl) {
-    const label = `${track.artist ? track.artist + ' — ' : ''}${track.title}`;
-    showProgressToast(`Получение ссылки… ${label}`, { kind: 'progress' });
-    if (!track.url) {
-      try {
-        const result = await pageCall('VKD_RELOAD_AUDIO', 'VKD_RELOAD_AUDIO_DONE', { ids: [track.reloadId || track.id] }, 8000);
-        if (result?.resolved?.[track.id]) track.url = result.resolved[track.id];
-      } catch {}
-    }
-    if (!track.url) {
-      showProgressToast('Не удалось получить ссылку на трек', { kind: 'error' });
-      return;
-    }
+  // ─── Single-track downloads: queue, panel and row marks ─────────────────────
+  // Every click on a row's «Скачать» becomes an item in soloDl. Up to
+  // SOLO_DL_MAX run at once, the rest wait their turn. One panel (bottom left,
+  // #vmu-dlq) lists them all with the stage, percent, size, speed and time
+  // left, and explains failures in plain words. The track's own row in VK's
+  // list gets a tint, a progress line and a ring over its cover, so it is clear
+  // which track is downloading. State lives here, not in the row button: VK
+  // mounts a row's action buttons only while the row is hovered, so the button
+  // is gone most of the time and is repainted from this map when it comes back.
+  // `var` and the `?.` guards: row sweeps call into this; keep it safe even if
+  // one ever ran before these lines (see the FX_ICO_* crash of 2026-12-12).
+  var SOLO_DL_MAX = 3;
+  var soloDl = new Map();
+  var soloDlSeq = 0;
+  var soloDlRaf = 0;
+  var soloDlCollapsed = false;
+  var soloDlListSig = '';
+  var SOLO_ACTIVE = new Set(['link', 'fetch', 'build', 'save']);
+  // item state → how the row shows it (the cover overlay and the row button)
+  var SOLO_ROW_STATE = { queued: 'queued', link: 'busy', fetch: 'fetch', build: 'busy', save: 'busy', done: 'done', error: 'error' };
+  var SOLO_STEPS = [['link', 'Ссылка'], ['fetch', 'Скачивание'], ['save', 'Сохранение']];
+  var SOLO_ICO = {
+    down: '<svg width="16" height="16" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M10 2.5a.75.75 0 0 1 .75.75v8.19l2.72-2.72a.75.75 0 1 1 1.06 1.06l-4 4a.75.75 0 0 1-1.06 0l-4-4a.75.75 0 0 1 1.06-1.06l2.72 2.72V3.25A.75.75 0 0 1 10 2.5zM3.5 14.25a.75.75 0 0 1 .75.75v1.5h11.5V15a.75.75 0 0 1 1.5 0v2.25a.75.75 0 0 1-.75.75H3.5a.75.75 0 0 1-.75-.75V15a.75.75 0 0 1 .75-.75z"/></svg>',
+    stop: '<svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="1.6"/></svg>',
+    close: '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M3.5 3.5l7 7M10.5 3.5l-7 7"/></svg>',
+    retry: '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.6 7.4A4.6 4.6 0 1 1 10.2 3.7"/><path d="M11.4 1.9v2.6H8.8"/></svg>',
+    folder: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5C2 3.7 2.7 3 3.5 3h2.8l1.5 1.6h4.7c.8 0 1.5.7 1.5 1.5v5.4c0 .8-.7 1.5-1.5 1.5h-9c-.8 0-1.5-.7-1.5-1.5z"/></svg>',
+    chevron: '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 5.5L7 9l3.5-3.5"/></svg>',
+    note: '<svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 13.5V4l7-1.5V12"/><circle cx="5" cy="13.5" r="2"/><circle cx="12" cy="12" r="2"/></svg>',
+    clock: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><path d="M8 5v3.2l2 1.3"/></svg>',
+    check: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.4l3 3 6-6.6"/></svg>',
+    alert: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M8 3.8v5M8 11.8v.01"/></svg>',
+    alertRound: '<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="7.3"/><path d="M10 6.3v4.4M10 13.7v.01"/></svg>',
+  };
 
-    // Mark loading + swap icon to "stop" so the click-handler knows to send
-    // VKD_CANCEL_SOLO_DL on the next click. Tooltip updates too.
-    btnEl.classList.add('vmu-single-dl-loading');
-    btnEl.dataset.vmuTrackId = track.id;
-    btnEl.dataset.vmuCancelled = '';
-    const origIcon = btnEl.innerHTML;
-    const origTip = btnEl.getAttribute('data-vmu-tip') || 'Скачать';
-    btnEl.innerHTML = ICON_DL_STOP;
-    btnEl.setAttribute('data-vmu-tip', 'Отменить');
-    const restoreBtn = () => {
-      btnEl.classList.remove('vmu-single-dl-loading');
-      btnEl.innerHTML = origIcon;
-      btnEl.setAttribute('data-vmu-tip', origTip);
-      delete btnEl.dataset.vmuTrackId;
-      delete btnEl.dataset.vmuCancelled;
+  function soloPlural(n, one, few, many) {
+    const m10 = n % 10, m100 = n % 100;
+    if (m10 === 1 && m100 !== 11) return one;
+    return m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14) ? few : many;
+  }
+  function soloSize(b) {
+    if (!(b > 0)) return '0 КБ';
+    if (b < 1048576) return Math.max(1, Math.round(b / 1024)) + ' КБ';
+    return (b / 1048576).toFixed(b < 10 * 1048576 ? 1 : 0).replace('.', ',') + ' МБ';
+  }
+  // "1,2 из 5,0 МБ": the unit once when both sides are in МБ
+  function soloSizeOf(part, whole, approx) {
+    const w = (approx ? '≈' : '') + soloSize(whole);
+    return part >= 1048576 && whole >= 1048576 ? soloSize(part).replace(' МБ', '') + ' из ' + w : soloSize(part) + ' из ' + w;
+  }
+  function soloTime(sec) {
+    const s = Math.max(1, Math.round(sec));
+    if (s < 60) return s + ' с';
+    const m = Math.floor(s / 60), r = s % 60;
+    return r ? `${m} мин ${r} с` : `${m} мин`;
+  }
+  // Progress ring (viewBox 36, r 15). pathLength 100 lets the arc take the
+  // percent as its dash offset directly.
+  function soloRing(size, spin) {
+    return `<svg class="vmu-dl-ring${spin ? ' is-spin' : ''}" width="${size}" height="${size}" viewBox="0 0 36 36" aria-hidden="true"><circle class="vmu-dl-ring-trk" cx="18" cy="18" r="15"/><circle class="vmu-dl-ring-arc" cx="18" cy="18" r="15" pathLength="100" transform="rotate(-90 18 18)"/></svg>`;
+  }
+
+  function soloDlRowId(row) {
+    return row?.dataset?.vmuId || row?.dataset?.fullId || '';
+  }
+  function soloDlRows(id) {
+    const q = CSS.escape(id);
+    return document.querySelectorAll(`[data-vmu-id="${q}"][data-vmu-track], [data-full-id="${q}"]`);
+  }
+
+  function soloDlFraction(it) {
+    if (it.state === 'done' || it.state === 'build' || it.state === 'save') return 1;
+    if (it.state !== 'fetch') return null;
+    if (it.segTotal) return Math.min(1, it.segDone / it.segTotal);
+    if (it.total) return Math.min(1, it.loaded / it.total);
+    return null;
+  }
+  function soloDlEta(it) {
+    const f = soloDlFraction(it);
+    if (it.state !== 'fetch' || f == null || f < 0.03 || f >= 1 || !it.fetchStart) return null;
+    const elapsed = (performance.now() - it.fetchStart) / 1000;
+    return elapsed < 0.8 ? null : elapsed * (1 - f) / f;
+  }
+  function soloDlBytes(it, loaded, total, estimated) {
+    const now = performance.now();
+    const dt = (now - it.speedAt) / 1000;
+    if (dt >= 0.4) {
+      const inst = Math.max(0, loaded - it.speedBytes) / dt;
+      it.speed = it.speed ? it.speed * 0.6 + inst * 0.4 : inst;
+      it.speedAt = now;
+      it.speedBytes = loaded;
+    }
+    it.loaded = loaded;
+    it.total = total || 0;
+    it.totalEstimated = !!estimated;
+  }
+
+  function soloDlStart(track, row, coverFallback) {
+    if (!track?.id) return;
+    const prev = soloDl.get(track.id);
+    if (prev && (prev.state === 'queued' || SOLO_ACTIVE.has(prev.state))) return;
+    if (prev) soloDlRemove(track.id, true);
+    const it = {
+      id: track.id, track: { ...track }, seq: ++soloDlSeq,
+      cover: row?.querySelector('img')?.src || coverFallback || '',
+      state: 'queued', cancelled: false,
+      loaded: 0, total: 0, totalEstimated: false, segDone: 0, segTotal: 0,
+      speed: 0, speedAt: 0, speedBytes: 0, fetchStart: 0, startedAt: 0, tookMs: 0,
+      isHls: false, ext: '', size: 0, dlId: null, error: null, failStep: '', timer: 0, el: null,
     };
+    soloDl.set(it.id, it);
+    soloDlPump();
+    soloDlRender();
+  }
 
-    const fn = dlSanitize([track.artist, track.title].filter(s => String(s || '').trim()).join(' - ') || 'track');
-    const isHls = track.url.includes('/a2/') || track.url.includes('.m3u8');
-    let res;
+  function soloDlPump() {
+    let running = 0;
+    for (const it of soloDl.values()) if (SOLO_ACTIVE.has(it.state)) running++;
+    for (const it of soloDl.values()) {
+      if (running >= SOLO_DL_MAX) break;
+      // soloDlRun flips the state before its first await, so the next
+      // round of this loop already counts it as running
+      if (it.state === 'queued') { running++; soloDlRun(it); }
+    }
+  }
 
+  function soloDlFail(code, raw) {
+    const e = new Error(raw || code);
+    e.vmuCode = code;
+    return e;
+  }
+
+  async function soloDlRun(it) {
+    const t = it.track;
+    const go = state => { it.state = state; soloDlRender(); };
+    it.startedAt = performance.now();
     try {
+      if (!t.url) {
+        go('link');
+        let r = null;
+        try {
+          r = await pageCall('VKD_RELOAD_AUDIO', 'VKD_RELOAD_AUDIO_DONE', { ids: [t.reloadId || t.id] }, 8000);
+        } catch (e) {
+          if (!t.fallbackUrl && !it.cancelled) throw soloDlFail('link', e.message);
+        }
+        if (r?.resolved?.[t.id]) t.url = r.resolved[t.id];
+        // a retry after an expired link asks VK for a fresh one first and
+        // falls back to the old link only if VK gives none
+        if (!t.url && t.fallbackUrl) t.url = t.fallbackUrl;
+        if (it.cancelled) throw soloDlFail('cancel');
+        if (!t.url) throw soloDlFail(t.isBlocked ? 'blocked' : 'nolink');
+      }
+
+      const isHls = t.url.includes('/a2/') || t.url.includes('.m3u8');
+      it.isHls = isHls;
+      it.fetchStart = it.speedAt = performance.now();
+      it.speedBytes = 0;
+      go('fetch');
+      let r;
       if (isHls) {
-        showProgressToast(`Подготовка HLS… ${label}`, { kind: 'progress', pct: 0 });
-        hlsProgressHandlers.set(track.id, (done, total) => {
-          const pct = total ? Math.round((done / total) * 100) : 0;
-          showProgressToast(`Скачивание ${pct}% · ${label}`, { kind: 'progress', pct });
+        hlsProgressHandlers.set(t.id, (done, total, bytes) => {
+          it.segDone = done;
+          it.segTotal = total;
+          // the total size is unknown until the last segment: estimate it from
+          // the average segment so far
+          if (bytes) soloDlBytes(it, bytes, done ? Math.round(bytes * total / done) : 0, done < total);
+          // all segments in: the page joins and unpacks them before replying
+          if (total && done >= total && it.state === 'fetch') it.state = 'build';
+          soloDlRender();
         });
-        const hlsUrl = track.url.includes('.m3u8') ? track.url : track.url + '/index.m3u8';
+        const hlsUrl = t.url.includes('.m3u8') ? t.url : t.url + '/index.m3u8';
         // No outer track-level parallelism competing here (single track), so
         // this goes past the general 1-10 "download threads" dial — segments
         // are small and latency-bound, not bandwidth-bound, so a higher
         // concurrency than that setting's own max keeps paying off.
-        const hlsResult = await pageCall('VKD_HLS_DOWNLOAD', 'VKD_HLS_DOWNLOAD_DONE', { url: hlsUrl, trackId: track.id, concurrency: 12 }, 300000, 'trackId');
-        hlsProgressHandlers.delete(track.id);
-        if (hlsResult?.aborted) {
-          res = { ok: false, aborted: true };
-        } else if (hlsResult?.ok && hlsResult.blobUrl) {
-          showProgressToast(`Сохранение файла… ${label}`, { kind: 'progress', pct: 100 });
-          res = await sendDlMsg(hlsResult.blobUrl, fn + '.' + (hlsResult.ext || 'ts'));
-        } else {
-          res = { ok: false, error: hlsResult?.error || 'HLS failed' };
-        }
+        r = await pageCall('VKD_HLS_DOWNLOAD', 'VKD_HLS_DOWNLOAD_DONE', { url: hlsUrl, trackId: t.id, concurrency: 12 }, 300000, 'trackId');
       } else {
-        showProgressToast(`Скачивание… ${label}`, { kind: 'progress' });
-        const fetchResult = await pageCall('VKD_FETCH_BLOB', 'VKD_FETCH_BLOB_DONE', { url: track.url, trackId: track.id }, 120000, 'trackId');
-        if (fetchResult?.aborted) {
-          res = { ok: false, aborted: true };
-        } else if (fetchResult?.ok && fetchResult.blobUrl) {
-          res = await sendDlMsg(fetchResult.blobUrl, fn + '.mp3');
-        } else {
-          res = { ok: false, error: fetchResult?.error || 'fetch failed' };
-        }
+        fetchProgressHandlers.set(t.id, (loaded, total) => {
+          soloDlBytes(it, loaded, total, false);
+          soloDlRender();
+        });
+        r = await pageCall('VKD_FETCH_BLOB', 'VKD_FETCH_BLOB_DONE', { url: t.url, trackId: t.id, progress: true }, 120000, 'trackId');
       }
-    } catch (e) {
-      res = { ok: false, error: e.message };
-    } finally {
-      hlsProgressHandlers.delete(track.id);
-    }
+      if (it.cancelled) throw soloDlFail('cancel');
+      if (!r?.blobUrl || r.size === 0) throw soloDlFail('empty');
+      it.ext = isHls ? (r.ext || 'ts') : 'mp3';
+      it.size = r.size || it.loaded || 0;
 
-    restoreBtn();
-    if (res?.aborted) {
-      showProgressToast(`Отменено · ${label}`, { kind: 'error' });
-    } else if (res?.ok) {
-      showProgressToast(`Готово · ${label}`, { kind: 'done' });
+      go('save');
+      const fn = dlSanitize([t.artist, t.title].filter(s => String(s || '').trim()).join(' - ') || 'track');
+      const res = await sendDlMsg(r.blobUrl, fn + '.' + it.ext);
+      if (!res?.ok) throw soloDlFail('save', res?.error || 'Chrome не подтвердил сохранение');
+      it.dlId = res.id ?? null;
+      it.tookMs = performance.now() - it.startedAt;
+      go('done');
+    } catch (e) {
+      const raw = String(e?.message || e || '');
+      // pageCall rejects on the page's ok:false, so a cancel arrives here as
+      // an error ("signal is aborted without reason" / __SOLO_CANCELLED__) —
+      // it used to be shown to the user as «Ошибка: signal is aborted…»
+      if (it.cancelled || e?.vmuCode === 'cancel' || /abort|__SOLO_CANCELLED__/i.test(raw)) {
+        go('cancelled');
+      } else {
+        it.failStep = it.state;
+        it.error = soloDlExplain(e);
+        console.warn('[vmu] single download failed:', t.id, it.failStep, raw);
+        go('error');
+      }
+    } finally {
+      hlsProgressHandlers.delete(t.id);
+      fetchProgressHandlers.delete(t.id);
+      soloDlSchedule(it);
+      soloDlPump();
+    }
+  }
+
+  // Raw failures (English, technical) → what happened and what to do, in
+  // Russian. The raw text is kept as a small «details» line.
+  function soloDlExplain(e) {
+    const raw = String(e?.message || e || '').trim();
+    const code = e?.vmuCode || '';
+    const status = Number((raw.match(/failed:?\s*(\d{3})\b/i) || [])[1]) || 0;
+    const out = (title, hint, extra) => ({ title, hint, raw: code && raw === code ? '' : raw, ...extra });
+    if (code === 'blocked') return out('Трек заблокирован в VK', 'Правообладатель ограничил доступ, поэтому скачать его нельзя.');
+    if (code === 'nolink') return out('VK не дал ссылку на файл', 'Обновите страницу и попробуйте снова. Если не поможет — трек, скорее всего, изъят или недоступен в вашей стране.');
+    if (/context invalidated/i.test(raw)) return out('Расширение было перезагружено', 'Обновите страницу vk.ru (F5) и запустите скачивание заново.');
+    if (/^Timeout: VKD_RELOAD/i.test(raw)) return out('VK не ответил вовремя', 'Ссылку на файл не удалось получить за 8 секунд. Проверьте интернет и повторите.');
+    if (/^Timeout:/i.test(raw)) return out('Скачивание оборвалось', 'Файл качался слишком долго — соединение медленное или прервалось. Повторите.');
+    if (code === 'empty') return out('VK прислал пустой файл', 'Так бывает при сбое на стороне VK. Повторите через минуту.');
+    if (code === 'save') return out('Chrome не сохранил файл', /filename/i.test(raw)
+      ? 'Chrome не принял имя файла (необычные символы в названии трека).'
+      : 'Проверьте, что Chrome может сохранять файлы в папку загрузок, и повторите.');
+    if ([403, 404, 410].includes(status)) return out(`Ссылка на файл устарела (ошибка ${status})`, 'VK выдаёт ссылки на время. Нажмите «Повторить» — расширение запросит новую.', { stale: true });
+    if (status === 429) return out('VK временно ограничил запросы', 'Слишком много запросов подряд. Подождите минуту и повторите.');
+    if (status >= 500) return out(`Сбой на сервере VK (ошибка ${status})`, 'Проблема на стороне VK. Подождите немного и повторите.');
+    if (/failed to fetch|networkerror|network error|load failed|ERR_/i.test(raw)) return out('Нет связи с сервером VK', 'Проверьте интернет или VPN и повторите.');
+    if (/no segments|no streams/i.test(raw)) return out('VK прислал пустой поток', 'У трека нет аудиоданных. Повторите позже.');
+    if (code === 'link') return out('Не удалось получить ссылку на файл', 'Обновите страницу и повторите.');
+    return out('Не удалось скачать трек', 'Повторите. Если ошибка не уходит, обновите страницу.');
+  }
+
+  function soloDlCancel(id) {
+    const it = soloDl.get(id);
+    if (!it || it.cancelled) return;
+    if (it.state === 'queued') {
+      it.cancelled = true;
+      it.state = 'cancelled';
+      soloDlSchedule(it);
+      soloDlRender();
+      return;
+    }
+    // the file is already being handed to Chrome: too late to stop
+    if (!SOLO_ACTIVE.has(it.state) || it.state === 'save') return;
+    it.cancelled = true;
+    window.postMessage({ type: 'VKD_CANCEL_SOLO_DL', trackId: id }, '*');
+    soloDlRender();
+  }
+
+  function soloDlRetry(id) {
+    const it = soloDl.get(id);
+    if (!it || it.state === 'queued' || SOLO_ACTIVE.has(it.state)) return;
+    const row = soloDlRows(id)[0];
+    const track = { ...((row && getTrackDataFromRow(row)) || it.track) };
+    if (it.error?.stale && track.url) { track.fallbackUrl = track.url; track.url = null; }
+    soloDlStart(track, row, it.cover);
+  }
+
+  function soloDlRemove(id, silent) {
+    const it = soloDl.get(id);
+    if (!it) return;
+    clearTimeout(it.timer);
+    soloDl.delete(id);
+    it.el?.remove();
+    for (const row of soloDlRows(id)) soloDlPaintRow(row);
+    if (!silent) soloDlRender();
+  }
+
+  // Done items leave the list after a while, cancelled ones sooner; errors
+  // stay until dismissed or retried. Never while the pointer is on the panel.
+  function soloDlSchedule(it) {
+    clearTimeout(it.timer);
+    const ms = it.state === 'done' ? 8000 : it.state === 'cancelled' ? 2500 : 0;
+    if (!ms) return;
+    const tick = () => {
+      if (soloDl.get(it.id) !== it) return;
+      if (document.getElementById('vmu-dlq')?.matches(':hover')) { it.timer = setTimeout(tick, 1500); return; }
+      soloDlRemove(it.id);
+    };
+    it.timer = setTimeout(tick, ms);
+  }
+
+  function soloDlRender() {
+    if (!soloDlRaf) soloDlRaf = requestAnimationFrame(soloDlPaint);
+  }
+
+  function soloDlPaint() {
+    soloDlRaf = 0;
+    const items = [...soloDl.values()];
+    let p = document.getElementById('vmu-dlq');
+    if (!items.length) {
+      if (p && !p._vmuClosing) {
+        p._vmuClosing = true;
+        p.classList.remove('is-shown');
+        setTimeout(() => { if (p._vmuClosing) p.remove(); }, 260);
+      }
     } else {
-      showProgressToast('Ошибка: ' + (res?.error || 'unknown'), { kind: 'error' });
+      if (p?._vmuClosing) { p._vmuClosing = false; p.classList.add('is-shown'); }
+      p = p || soloDlPanel();
+      soloDlPaintHead(p, items);
+      const sig = items.map(it => it.id + ':' + it.seq).join('|');
+      if (sig !== soloDlListSig) {
+        soloDlListSig = sig;
+        const list = p.querySelector('.vmu-dlq-list');
+        for (const it of items) list.appendChild(soloDlItemEl(it));
+      }
+      for (const it of items) soloDlPaintItem(it);
+    }
+    for (const it of items) for (const row of soloDlRows(it.id)) soloDlPaintRow(row);
+    for (const row of document.querySelectorAll('[data-vmu-dl-row]')) {
+      if (!soloDl.has(soloDlRowId(row))) soloDlPaintRow(row);
+    }
+  }
+
+  function soloDlPanel() {
+    const p = document.createElement('section');
+    p.id = 'vmu-dlq';
+    p.className = 'vmu-dlq' + (soloDlCollapsed ? ' is-collapsed' : '');
+    p.setAttribute('aria-label', 'Скачивание треков');
+    p.innerHTML = `
+      <div class="vmu-dlq-head">
+        <span class="vmu-dlq-head-ico" aria-hidden="true"></span>
+        <div class="vmu-dlq-head-txt">
+          <div class="vmu-dlq-title"></div>
+          <div class="vmu-dlq-sum" role="status"></div>
+        </div>
+        <button type="button" class="vmu-dlq-hbtn" data-act="clear" data-vmu-tip="Убрать из списка готовые и отменённые">Очистить</button>
+        <button type="button" class="vmu-dlq-ibtn vmu-dlq-collapse" data-act="collapse" data-vmu-tip="${soloDlCollapsed ? 'Развернуть' : 'Свернуть'}" aria-label="${soloDlCollapsed ? 'Развернуть' : 'Свернуть'}">${SOLO_ICO.chevron}</button>
+        <button type="button" class="vmu-dlq-ibtn" data-act="close" data-vmu-tip="Закрыть" aria-label="Закрыть">${SOLO_ICO.close}</button>
+      </div>
+      <div class="vmu-dlq-total"><i></i></div>
+      <div class="vmu-dlq-list"></div>`;
+    p.addEventListener('click', soloDlOnClick);
+    soloDlListSig = '';
+    document.body.appendChild(p);
+    requestAnimationFrame(() => requestAnimationFrame(() => p.classList.add('is-shown')));
+    return p;
+  }
+
+  function soloDlPaintHead(p, items) {
+    let left = 0, done = 0, errs = 0, sum = 0, n = 0;
+    for (const it of items) {
+      if (it.state === 'queued' || SOLO_ACTIVE.has(it.state)) left++;
+      else if (it.state === 'done') done++;
+      else if (it.state === 'error') errs++;
+      if (it.state !== 'cancelled') {
+        n++;
+        sum += it.state === 'done' || it.state === 'error' ? 1 : (soloDlFraction(it) || 0);
+      }
+    }
+    const mode = left ? 'busy' : errs ? 'error' : done ? 'done' : 'idle';
+    if (p.dataset.mode !== mode) {
+      p.dataset.mode = mode;
+      p.querySelector('.vmu-dlq-head-ico').innerHTML = mode === 'busy' ? SOLO_ICO.down
+        : mode === 'error' ? SOLO_ICO.alert : mode === 'done' ? SOLO_ICO.check : SOLO_ICO.close;
+    }
+    const tracks = k => `${k} ${soloPlural(k, 'трек', 'трека', 'треков')}`;
+    let title, line;
+    if (left) {
+      title = 'Скачивание';
+      line = (items.length > 1 ? `Осталось ${left} из ${items.length}` : 'Идёт скачивание') + (errs ? ` · ошибок: ${errs}` : '');
+    } else if (errs) {
+      title = done ? 'Скачано не всё' : 'Не удалось скачать';
+      line = done ? `Сохранено ${done} из ${done + errs}` : `Ошибка ${errs === 1 ? 'в 1 треке' : `в ${errs} треках`} — подробности ниже`;
+    } else if (done) {
+      title = 'Скачивание завершено';
+      line = `${tracks(done)} в папке «VK Music»`;
+    } else {
+      title = 'Скачивание';
+      line = 'Отменено';
+    }
+    p.querySelector('.vmu-dlq-title').textContent = title;
+    const sumEl = p.querySelector('.vmu-dlq-sum');
+    if (sumEl.textContent !== line) sumEl.textContent = line;
+    const total = p.querySelector('.vmu-dlq-total');
+    total.hidden = !(left && n > 1);
+    total.firstElementChild.style.width = n ? (sum / n * 100).toFixed(1) + '%' : '0%';
+    p.querySelector('[data-act="clear"]').hidden = !(left && items.length > left);
+    p.querySelector('[data-act="close"]').hidden = !!left;
+  }
+
+  function soloDlItemEl(it) {
+    if (it.el) return it.el;
+    const el = document.createElement('div');
+    el.className = 'vmu-dlq-item';
+    el.dataset.id = it.id;
+    el.innerHTML = `
+      <div class="vmu-dlq-cover">${it.cover ? '<img alt="" draggable="false">' : SOLO_ICO.note}<span class="vmu-dlq-badge"></span></div>
+      <div class="vmu-dlq-main">
+        <div class="vmu-dlq-top">
+          <button type="button" class="vmu-dlq-name" data-act="locate" data-vmu-tip="Показать трек в списке"><span class="vmu-dlq-t"></span><span class="vmu-dlq-a"></span></button>
+          <div class="vmu-dlq-acts"></div>
+        </div>
+        <div class="vmu-dlq-steps">${SOLO_STEPS.map(([k, label], i) => `${i ? '<span class="vmu-dlq-conn"></span>' : ''}<span class="vmu-dlq-step" data-step="${k}"><i></i>${label}</span>`).join('')}</div>
+        <div class="vmu-dlq-bar"><i></i></div>
+        <div class="vmu-dlq-meta"></div>
+        <div class="vmu-dlq-err" hidden>
+          <div class="vmu-dlq-err-t"></div>
+          <div class="vmu-dlq-err-h"></div>
+          <div class="vmu-dlq-err-raw"></div>
+          <button type="button" class="vmu-dlq-retry" data-act="retry">${SOLO_ICO.retry}<span>Повторить</span></button>
+        </div>
+      </div>`;
+    if (it.cover) el.querySelector('img').src = it.cover;
+    el.querySelector('.vmu-dlq-t').textContent = it.track.title || 'Без названия';
+    el.querySelector('.vmu-dlq-a').textContent = it.track.artist || '';
+    it.el = el;
+    return el;
+  }
+
+  function soloDlActsHtml(it) {
+    const b = (act, ico, tip, cls) => `<button type="button" class="vmu-dlq-ibtn${cls ? ' ' + cls : ''}" data-act="${act}" data-vmu-tip="${tip}" aria-label="${tip}">${ico}</button>`;
+    switch (it.state) {
+      case 'queued': return b('cancel', SOLO_ICO.close, 'Убрать из очереди');
+      case 'link': case 'fetch': case 'build': return it.cancelled ? '' : b('cancel', SOLO_ICO.stop, 'Отменить скачивание', 'is-stop');
+      case 'done': return (it.dlId != null ? b('show', SOLO_ICO.folder, 'Показать в папке') : '') + b('dismiss', SOLO_ICO.close, 'Убрать из списка');
+      case 'error': return b('dismiss', SOLO_ICO.close, 'Убрать из списка');
+      case 'cancelled': return b('retry', SOLO_ICO.retry, 'Скачать снова') + b('dismiss', SOLO_ICO.close, 'Убрать из списка');
+    }
+    return '';
+  }
+
+  function soloDlMeta(it) {
+    const s = (txt, cls) => `<span${cls ? ` class="${cls}"` : ''}>${txt}</span>`;
+    if (it.cancelled && SOLO_ACTIVE.has(it.state)) return [s('Отменяем…')];
+    switch (it.state) {
+      case 'queued': {
+        let ahead = 0;
+        for (const x of soloDl.values()) if (x.state === 'queued' && x.seq < it.seq) ahead++;
+        return [s('В очереди'), s(ahead ? `перед ним ${ahead} ${soloPlural(ahead, 'трек', 'трека', 'треков')}` : 'начнётся следующим')];
+      }
+      case 'link': return [s('Запрашиваем у VK ссылку на файл…')];
+      case 'fetch': {
+        const f = soloDlFraction(it);
+        if (f == null && !it.loaded) return [s(it.isHls ? 'Подключаемся к потоку…' : 'Подключаемся к серверу…')];
+        const out = [];
+        if (f != null) out.push(s(Math.floor(f * 100) + '%', 'vmu-dlq-pct'));
+        if (it.loaded) out.push(s(it.total ? soloSizeOf(it.loaded, it.total, it.totalEstimated) : soloSize(it.loaded)));
+        if (it.speed > 0) out.push(s(soloSize(it.speed) + '/с'));
+        const eta = soloDlEta(it);
+        if (eta != null) out.push(s('осталось ' + soloTime(eta), 'vmu-dlq-eta'));
+        return out;
+      }
+      case 'build': return [s(it.segTotal ? `Собираем файл из ${it.segTotal} ${soloPlural(it.segTotal, 'фрагмента', 'фрагментов', 'фрагментов')}…` : 'Собираем файл…')];
+      case 'save': return [s('Передаём файл в Chrome…')];
+      case 'done': return [s('Сохранено', 'vmu-dlq-ok'), it.size ? s(soloSize(it.size)) : '', it.ext ? s(it.ext.toUpperCase()) : '', it.tookMs ? s('за ' + soloTime(it.tookMs / 1000)) : ''].filter(Boolean);
+      case 'cancelled': return [s('Скачивание отменено')];
+    }
+    return [];
+  }
+
+  function soloDlPaintItem(it) {
+    const el = soloDlItemEl(it);
+    const key = it.state + (it.cancelled ? '!' : '');
+    if (el.dataset.key !== key) {
+      el.dataset.key = key;
+      el.dataset.state = it.state;
+      // which of Ссылка / Скачивание / Сохранение is current (or failed)
+      const stepAt = { link: 0, fetch: 1, build: 1, save: 2, done: 3 };
+      const cur = stepAt[it.state === 'error' ? it.failStep : it.state] ?? -1;
+      el.querySelectorAll('.vmu-dlq-step').forEach((s, i) => {
+        s.classList.toggle('is-done', i < cur);
+        s.classList.toggle('is-cur', i === cur && it.state !== 'error');
+        s.classList.toggle('is-err', i === cur && it.state === 'error');
+      });
+      el.querySelector('.vmu-dlq-acts').innerHTML = soloDlActsHtml(it);
+      const err = el.querySelector('.vmu-dlq-err');
+      err.hidden = it.state !== 'error';
+      if (it.state === 'error' && it.error) {
+        err.querySelector('.vmu-dlq-err-t').textContent = it.error.title;
+        err.querySelector('.vmu-dlq-err-h').textContent = it.error.hint;
+        const raw = err.querySelector('.vmu-dlq-err-raw');
+        raw.textContent = it.error.raw ? 'Подробности: ' + it.error.raw : '';
+        raw.hidden = !it.error.raw;
+      }
+      el.querySelector('.vmu-dlq-badge').innerHTML = it.state === 'done' ? SOLO_ICO.check
+        : it.state === 'error' ? SOLO_ICO.alert : it.state === 'queued' ? SOLO_ICO.clock : '';
+      if (tooltipTarget && !tooltipTarget.isConnected) hideDlTooltip();
+    }
+    const f = soloDlFraction(it);
+    const bar = el.querySelector('.vmu-dlq-bar');
+    const busy = SOLO_ACTIVE.has(it.state);
+    bar.hidden = !busy;
+    bar.classList.toggle('is-indet', busy && (it.state !== 'fetch' || f == null));
+    bar.firstElementChild.style.width = busy && it.state === 'fetch' && f != null ? (f * 100).toFixed(1) + '%' : '';
+    const meta = soloDlMeta(it).join('');
+    const metaEl = el.querySelector('.vmu-dlq-meta');
+    if (metaEl._vmuHtml !== meta) { metaEl._vmuHtml = meta; metaEl.innerHTML = meta; }
+  }
+
+  function soloDlOnClick(e) {
+    const el = e.target.closest('[data-act]');
+    if (!el) return;
+    const act = el.dataset.act;
+    const p = document.getElementById('vmu-dlq');
+    if (act === 'collapse') {
+      soloDlCollapsed = !soloDlCollapsed;
+      p?.classList.toggle('is-collapsed', soloDlCollapsed);
+      const tip = soloDlCollapsed ? 'Развернуть' : 'Свернуть';
+      el.setAttribute('data-vmu-tip', tip);
+      el.setAttribute('aria-label', tip);
+      hideDlTooltip();
+      return;
+    }
+    if (act === 'clear' || act === 'close') {
+      for (const x of [...soloDl.values()]) {
+        if (x.state !== 'queued' && !SOLO_ACTIVE.has(x.state)) soloDlRemove(x.id, true);
+      }
+      hideDlTooltip();
+      soloDlRender();
+      return;
+    }
+    const id = el.closest('.vmu-dlq-item')?.dataset.id;
+    const it = id ? soloDl.get(id) : null;
+    if (!it) return;
+    if (act === 'cancel') soloDlCancel(id);
+    else if (act === 'retry') soloDlRetry(id);
+    else if (act === 'dismiss') { hideDlTooltip(); soloDlRemove(id); }
+    else if (act === 'show' && it.dlId != null) {
+      try { chrome.runtime.sendMessage({ type: 'VKD_SHOW_DOWNLOAD', id: it.dlId }, () => void chrome.runtime.lastError); } catch {}
+    } else if (act === 'locate') {
+      const row = soloDlRows(id)[0];
+      if (!row) { showToast('Этого трека нет в открытом списке', true); return; }
+      row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      try {
+        row.animate([{ opacity: 1 }, { opacity: 0.2 }, { opacity: 1 }, { opacity: 0.2 }, { opacity: 1 }],
+          { duration: 1100, delay: 250, pseudoElement: '::before' });
+      } catch {}
+    }
+  }
+
+  // The track's row in VK's list: data-vmu-dl-row drives the tint and the
+  // progress line (style.css), plus a ring/icon over the cover and the state
+  // of our row button. A row VK re-mounts comes back unmarked; the next paint
+  // or row sweep marks it again.
+  function soloDlPaintRow(row) {
+    if (!soloDl) return;
+    const it = soloDl.get(soloDlRowId(row));
+    const vis = it ? SOLO_ROW_STATE[it.state] : null;
+    if (!vis) {
+      if (row.hasAttribute('data-vmu-dl-row')) {
+        row.removeAttribute('data-vmu-dl-row');
+        row.style.removeProperty('--vmu-dl-p');
+      }
+      row.querySelector('.vmu-dl-cover')?.remove();
+      soloDlPaintBtn(row.querySelector('.vmu-single-dl'), null);
+      return;
+    }
+    if (row.getAttribute('data-vmu-dl-row') !== vis) row.setAttribute('data-vmu-dl-row', vis);
+    const f = soloDlFraction(it);
+    row.style.setProperty('--vmu-dl-p', f == null ? '0' : f.toFixed(3));
+    const box = row.querySelector('img')?.parentElement;
+    if (box) {
+      let ov = box.querySelector(':scope > .vmu-dl-cover');
+      if (!ov) {
+        ov = document.createElement('span');
+        ov.className = 'vmu-dl-cover';
+        box.appendChild(ov);
+      }
+      const kind = vis === 'fetch' ? (f == null ? 'busy' : 'ring') : vis;
+      if (ov.dataset.s !== kind) {
+        ov.dataset.s = kind;
+        ov.innerHTML = kind === 'ring' ? soloRing(32, false) + '<span class="vmu-dl-pct"><b>0</b><small>%</small></span>'
+          : kind === 'busy' ? soloRing(30, true)
+          : kind === 'queued' ? SOLO_ICO.clock
+          : kind === 'done' ? SOLO_ICO.check : SOLO_ICO.alert;
+      }
+      if (kind === 'ring') {
+        const pct = Math.floor(f * 100);
+        ov.querySelector('.vmu-dl-ring-arc').style.strokeDashoffset = String(100 - f * 100);
+        const b = ov.querySelector('b');
+        if (b.textContent !== String(pct)) b.textContent = pct;
+      }
+    }
+    soloDlPaintBtn(row.querySelector('.vmu-single-dl'), it);
+  }
+
+  function soloDlPaintBtn(btn, it) {
+    if (!btn) return;
+    const vis = it ? SOLO_ROW_STATE[it.state] || '' : '';
+    const kind = vis === 'fetch' && soloDlFraction(it) == null ? 'busy' : vis;
+    if ((btn.dataset.vmuDlState || '') !== kind) {
+      if (kind) btn.dataset.vmuDlState = kind; else delete btn.dataset.vmuDlState;
+      btn.innerHTML = kind === 'queued' ? SOLO_ICO.clock
+        : kind === 'busy' ? soloRing(22, true) + '<span class="vmu-dl-sq"></span>'
+        : kind === 'fetch' ? soloRing(22, false) + '<span class="vmu-dl-sq"></span>'
+        : kind === 'done' ? SOLO_ICO.check
+        : kind === 'error' ? SOLO_ICO.alertRound
+        : ICON_DL_SINGLE;
+    }
+    const tip = !it ? 'Скачать'
+      : it.state === 'queued' ? 'В очереди на скачивание\nНажмите, чтобы убрать'
+      : it.state === 'save' ? 'Сохраняем файл…'
+      : SOLO_ACTIVE.has(it.state) ? 'Скачивается\nНажмите, чтобы отменить'
+      : it.state === 'done' ? 'Скачано\nНажмите, чтобы скачать ещё раз'
+      : it.state === 'error' ? `Не скачалось: ${it.error?.title || 'ошибка'}\nНажмите, чтобы повторить`
+      : 'Скачать';
+    if (btn.getAttribute('data-vmu-tip') !== tip) {
+      btn.setAttribute('data-vmu-tip', tip);
+      btn.setAttribute('aria-label', tip.split('\n')[0]);
+    }
+    if (kind === 'fetch') {
+      btn.querySelector('.vmu-dl-ring-arc').style.strokeDashoffset = String(100 - soloDlFraction(it) * 100);
     }
   }
 
@@ -16079,6 +17537,16 @@
     tip.textContent = text;
     tip.classList.add('vmu-tooltip-show');
     const rect = target.getBoundingClientRect();
+    tip.classList.remove('vmu-tooltip-left', 'vmu-tooltip-right');
+    if (target.closest('.vmu-dock')) {
+      // a vertical column: beside the button (right if it fits), not over its neighbours
+      const sideGap = 12;
+      const toRight = rect.right + sideGap + tip.offsetWidth <= window.innerWidth - 4;
+      tip.classList.remove('vmu-tooltip-below');
+      tip.classList.add(toRight ? 'vmu-tooltip-right' : 'vmu-tooltip-left');
+      tip.style.left = (toRight ? rect.right + sideGap : rect.left - sideGap - tip.offsetWidth) + 'px';
+      tip.style.top = Math.max(4, Math.min(window.innerHeight - tip.offsetHeight - 4, rect.top + (rect.height - tip.offsetHeight) / 2)) + 'px';
+    } else {
     const gap = 16;
     const above = rect.top - tip.offsetHeight - gap;
     const below = rect.bottom + gap;
@@ -16087,6 +17555,7 @@
     tip.classList.toggle('vmu-tooltip-below', placeBelow);
     tip.style.top = (placeBelow ? below : above) + 'px';
     tip.style.left = Math.max(4, Math.min(window.innerWidth - tip.offsetWidth - 4, left)) + 'px';
+    }
     if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
       tooltipMotion = tip.animate([
         { opacity: 0, transform: 'scale(.8)' },
@@ -16177,19 +17646,16 @@
       e.stopPropagation();
       e.stopImmediatePropagation();
       hideDlTooltip();
-      if (btn.classList.contains('vmu-single-dl-loading')) {
-        // Second click while the download is running = abort it.
-        const tid = btn.dataset.vmuTrackId;
-        if (tid) {
-          btn.dataset.vmuCancelled = '1';
-          window.postMessage({ type: 'VKD_CANCEL_SOLO_DL', trackId: tid }, '*');
-        }
-        return;
-      }
       const track = getTrackDataFromRow(row);
       if (!track) { showToast('Не удалось определить трек', true); return; }
-      downloadSingleTrack(track, btn);
+      // a click on a track that is queued or downloading cancels it; on a
+      // failed one, retries it; otherwise it starts (again)
+      const cur = soloDl.get(track.id);
+      if (cur && (cur.state === 'queued' || SOLO_ACTIVE.has(cur.state))) { soloDlCancel(track.id); return; }
+      if (cur?.state === 'error') { soloDlRetry(track.id); return; }
+      soloDlStart(track, row);
     }, true);
+    if (soloDl?.size) soloDlPaintBtn(btn, soloDl.get(soloDlRowId(row)));
     return btn;
   }
 
@@ -16219,6 +17685,8 @@
 
   function injectSingleDlBtn(row) {
     if (!getTrackDataFromRow(row)) return;
+    // a row VK re-mounted mid-download comes back without its mark
+    if (soloDl?.size) soloDlPaintRow(row);
 
     // Prefer the actions button group: VK's own action panel. It is nested
     // one level inside a [data-testid="audiorow-actions"] wrapper
@@ -16349,6 +17817,9 @@
           injectSingleDlBtn(row);
           row.__vmuSwept = { sig, t: now };
         }
+        // rows skipped above (swept < 4 s ago) may still be fresh mounts of a
+        // downloading track: one paint re-marks every row of every item
+        if (soloDl?.size) soloDlRender();
       }, 50);
     };
     sweep();
@@ -18061,7 +19532,8 @@
     for (const sec of document.querySelectorAll('section')) {
       if (sec.getAttribute('data-testid') === 'AudioPage_PlayerBlock'
         && sec.querySelector('[data-testid="audio-player-controls-state-button"]')
-        && sec.querySelector('[data-testid="audioplayerplaybackbody-progressbar"]')) continue;
+        && sec.querySelector('[data-testid="audioplayerplaybackbody-progressbar"]')
+        && sec.querySelector('[data-testid="ToggleCurrentTargets"]')) continue;
       if (vmuInOverlay(sec)) continue;
       const btns = sec.querySelectorAll('button');
       if (btns.length < 5) continue;
@@ -18454,9 +19926,6 @@
   }
   setInterval(() => { if (!document.hidden) restoreVkTestIds(); }, 1000);
   restoreVkTestIds(true);
-  // a stamp of which build of this file the browser actually loaded, so a
-  // page check can tell a reloaded extension from a stale one
-  document.documentElement.setAttribute('data-vmu-build', '2026-11-29-bulk-resume');
   injectPlaylistCollectButton();
   injectPlaylistViewActions();
 
@@ -18492,6 +19961,8 @@
     // others.
     if (hasAudio) {
       try { injectCatalogToolbarButtons(); } catch (err) { console.warn('[VK Multi Upload] toolbar inject failed:', err); }
+    } else if (document.getElementById('vmu-dock')) {
+      getVmuDock(); // hides the side panel once its toolbar is gone
     }
 
     // Inject into VK's upload dialog whenever it appears;
@@ -18560,6 +20031,9 @@
     // injectPlaylistViewActions() bails out after one scoped query + a key
     // check, so repeat calls during a mutation storm cost almost nothing.
     try { injectPlaylistViewActions(); } catch (err) { console.warn('[VK Multi Upload] playlist actions:', err); }
+    // the equalizer button sits in VK's player bar: put back in the same batch
+    // VK re-rendered it in, not up to 250 ms later
+    try { injectAudioFxIntoPlayerBar(); } catch (err) { console.warn('[VK Multi Upload] fx button:', err); }
     if (_mutScheduled) return;
     let relevant = false;
     for (const m of muts) {
@@ -18685,7 +20159,10 @@
           type: 'VMU_WORKER_FILE_CHUNK', url: item.url, start, token: fileToken, profile,
         });
         if (!chunk?.ok) throw new Error('Не удалось получить файл · ' + (chunk?.error || 'нет ответа'));
-        const bytes = Uint8Array.from(atob(chunk.base64), char => char.charCodeAt(0));
+        // Простой цикл в десятки раз быстрее Uint8Array.from с функцией.
+        const binary = atob(chunk.base64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
         if (!bytes.length || chunk.total > 200 * 1024 * 1024 || start + bytes.length > chunk.total
             || total !== undefined && total !== chunk.total) throw new Error('Размер файла изменился.');
         parts.push(bytes);
@@ -18695,6 +20172,58 @@
       files.push(new File(parts, item.name, { type: item.type || '' }));
     }
     return files;
+  }
+
+  // Читает тем же способом, что и проверка дублей автоплейлиста, но не отдаёт
+  // воркеру обрезанный список без его согласия.
+  async function workerListPlaylists(args) {
+    if (!location.pathname.startsWith('/audios')) {
+      throw new Error('Открой страницу аудиозаписей владельца (/audios…).');
+    }
+    const ownerId = getVkUserId();
+    const scanned = await readOwnerPlaylistCatalog(ownerId)
+      .catch(error => ({ playlists: [], complete: false, error: error.message }));
+    const playlists = scanned.playlists.map(({ id, title }) => ({ id, title }));
+    if (scanned.complete || (args.allowPartial === true && playlists.length)) return playlists;
+    const listed = ownerId && await pageCall('VKD_PLAYLIST_ORDER_LIST', 'VKD_PLAYLIST_ORDER_LIST_DONE', {
+      ownerId, reqId: crypto.randomUUID(),
+    }, 60000, 'reqId').catch(() => null);
+    if (!listed?.success || !Array.isArray(listed.items)) {
+      throw new Error(`Прочитано только ${playlists.length} плейлистов, весь список не получен.`
+        + (scanned.error ? ` ${scanned.error}` : '')
+        + (playlists.length ? ' Неполный список можно получить с allowPartial: true.' : '')
+        + (listed?.error ? ` Список через API ВК тоже не пришёл: ${listed.error}` : ''));
+    }
+    const merged = new Map(listed.items.map(item => {
+      const id = item.ownerId + '_' + item.id;
+      return [id, { id, title: item.title }];
+    }));
+    for (const playlist of playlists) {
+      if (!merged.has(playlist.id)) merged.set(playlist.id, playlist);
+    }
+    return [...merged.values()];
+  }
+
+  async function workerPlaylistTracks(args) {
+    // Вне страницы плейлиста сканер собрал бы все треки подряд и выдал их за плейлист.
+    const open = location.pathname.match(/^\/music\/playlist\/(-?\d+_\d+(?:_[0-9a-f]+)?)/)?.[1];
+    const target = args.playlistId ?? open;
+    if (target === undefined) throw new Error('Открой страницу плейлиста или передай playlistId.');
+    if (typeof target !== 'string' || !/^-?\d+_\d+(?:_[0-9a-f]+)?$/.test(target)) {
+      throw new Error('playlistId имеет вид ownerId_playlistId.');
+    }
+    const [ownerId, playlistId, accessHash = ''] = target.split('_');
+    // Полный список по cookies страницы: не зависит ни от видимости вкладки, ни от токена.
+    const full = await pageCall('VMU_WORKER_TRACKS', 'VMU_WORKER_TRACKS_DONE', {
+      reqId: crypto.randomUUID(), ownerId, playlistId, accessHash,
+    }, 60000, 'reqId').catch(error => error);
+    // Открытая видимая страница знает ещё и о блокировках, но годится, только если прочитана целиком.
+    if (target === open && !document.hidden) {
+      const scanned = await scanPlaylistTracksOnPage();
+      if (full instanceof Error || scanned.length >= full.tracks.length) return scanned;
+    }
+    if (full instanceof Error) throw new Error('Не удалось прочитать плейлист: ' + full.message);
+    return full.tracks;
   }
 
   async function runWorkerApi(message) {
@@ -18758,23 +20287,35 @@
         await handoffFilesNatively(files, null, {
           autoPlaylist: args.autoPlaylist === true, workerBatchId: message.commandId,
         });
-        if (!nativeUploadTracker?.handedOff) throw new Error('Файлы не переданы в окно ВК.');
-        return { submitted: files.length, trackerId: nativeUploadTracker.id, batchId: message.commandId };
+        // Трекер прошлой пачки в открытом окне не должен выглядеть успехом этой.
+        const tracker = nativeUploadTracker?.workerBatchId === message.commandId ? nativeUploadTracker : null;
+        const rejected = (tracker?.rows || []).filter(row => row.state === 'error')
+          .map(row => ({ name: row.file.name, reason: row.reason }));
+        if (!tracker?.handedOff) {
+          throw new Error(['Файлы не переданы в окно ВК.', ...rejected.map(item => `${item.name}: ${item.reason}`)].join(' '));
+        }
+        const submitted = tracker.rows.filter(row => !['error', 'cancelled'].includes(row.state)).length;
+        return { submitted, rejected, trackerId: tracker.id, batchId: message.commandId };
       }
-      case 'upload.status':
+      case 'upload.status': {
+        const finished = rows => rows.every(row => !row || !NATIVE_UPLOAD_ACTIVE.has(row.state));
         if (args.batchId) {
           const result = workerReadUpload();
-          return result?.batchId === args.batchId ? result : null;
+          if (result?.batchId !== args.batchId) return null;
+          // live: false вместе с finished: false значит, что страница перестала следить за пачкой.
+          return { ...result, live: nativeUploadTracker?.workerBatchId === args.batchId, finished: finished(result.rows) };
         }
         return nativeUploadTracker ? {
           id: nativeUploadTracker.id,
           uploadLimitAt: nativeUploadTracker.uploadLimitAt,
+          finished: finished(nativeUploadTracker.rows),
           rows: nativeUploadTracker.rows.map(row => ({ name: row.file.name, state: row.state, reason: row.reason })),
         } : null;
+      }
       case 'playlist.list':
-        return scanAllOwnerPlaylists();
+        return workerListPlaylists(args);
       case 'playlist.tracks':
-        return scanPlaylistTracksOnPage();
+        return workerPlaylistTracks(args);
       case 'playlist.create': {
         const ownerId = getVkUserId();
         if (!ownerId || String(args.ownerId) !== String(ownerId)

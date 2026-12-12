@@ -633,7 +633,7 @@ html.vmu-theme-light {
   position: absolute;
   inset: 0;
   border-radius: 6px;
-  background: linear-gradient(90deg, rgba(245,166,35,0.32), rgba(245,166,35,0.1) 60%, transparent);
+  background: rgba(245,166,35,0.2);
   animation: vmu-dupe-blink 1.6s ease-in-out infinite;
   pointer-events: none;
 }
@@ -721,7 +721,7 @@ html.vmu-theme-light {
   position: absolute;
   inset: 0;
   border-radius: 6px;
-  background: linear-gradient(90deg, rgba(230,70,70,0.34), rgba(230,70,70,0.1) 60%, transparent);
+  background: rgba(230,70,70,0.2);
   animation: vmu-blocked-blink 1.6s ease-in-out infinite;
   pointer-events: none;
 }
@@ -1165,6 +1165,14 @@ html.vmu-theme-light {
   border-top-color: transparent;
   border-bottom-color: rgb(50,50,50);
 }
+#vmu-tooltip.vmu-tooltip-right::after,
+#vmu-tooltip.vmu-tooltip-left::after {
+  top: 50%;
+  transform: translateY(-50%);
+  border-top-color: transparent;
+}
+#vmu-tooltip.vmu-tooltip-right::after { left: auto; right: 100%; border-right-color: rgb(50,50,50); }
+#vmu-tooltip.vmu-tooltip-left::after { left: 100%; border-left-color: rgb(50,50,50); }
 #vmu-tooltip.vmu-tooltip-show {
   opacity: 1;
   visibility: visible;
@@ -1177,11 +1185,102 @@ html.vmu-theme-light {
   opacity: 1;
   color: var(--vmu-text);
 }
-.vmu-single-dl-loading {
-  opacity: 1 !important;
-  color: #e64646 !important;
+/* Row button while its track is in the download queue (content.js
+   soloDlPaintBtn): always visible, a ring with the progress and a stop
+   square while downloading (red on hover = click cancels), a check when
+   done, «!» on failure. */
+.vmu-single-dl[data-vmu-dl-state] { opacity: 1 !important; }
+.vmu-single-dl:is([data-vmu-dl-state="busy"], [data-vmu-dl-state="fetch"], [data-vmu-dl-state="queued"]) { color: #2688eb; }
+.vmu-single-dl:is([data-vmu-dl-state="busy"], [data-vmu-dl-state="fetch"], [data-vmu-dl-state="queued"]):hover { color: #e64646; }
+.vmu-single-dl[data-vmu-dl-state="done"] { color: #4bb34b; }
+.vmu-single-dl[data-vmu-dl-state="error"] { color: #e64646; }
+.vmu-dl-sq {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 7px;
+  height: 7px;
+  margin: -3.5px 0 0 -3.5px;
+  border-radius: 1.5px;
+  background: currentColor;
 }
-.vmu-single-dl-loading:hover { color: #ff5757 !important; }
+/* progress ring shared by the row button and the cover overlay
+   (viewBox 36, pathLength 100: the dash offset is 100 − percent) */
+.vmu-dl-ring { display: block; overflow: visible; }
+.vmu-dl-ring-trk { fill: none; stroke: currentColor; stroke-opacity: .25; stroke-width: 3.2; }
+.vmu-dl-ring-arc {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 3.2;
+  stroke-linecap: round;
+  stroke-dasharray: 100;
+  stroke-dashoffset: 100;
+  transition: stroke-dashoffset .2s ease;
+}
+.vmu-dl-ring.is-spin { animation: vmu-spin .9s linear infinite; }
+.vmu-dl-ring.is-spin .vmu-dl-ring-arc { stroke-dasharray: 28 100; stroke-dashoffset: 0; transition: none; }
+
+/* The downloading track's row in VK's list (data-vmu-dl-row, set by
+   soloDlPaintRow): a tinted frame, a progress line along the bottom and an
+   overlay on the cover — the row stays marked while the pointer is
+   elsewhere, unlike VK's hover-only action buttons. */
+[data-vmu-dl-row] { position: relative; }
+[data-vmu-dl-row]::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 8px;
+  pointer-events: none;
+  background: rgba(38,136,235,.10);
+  box-shadow: inset 0 0 0 1px rgba(38,136,235,.34);
+}
+[data-vmu-dl-row="queued"]::before {
+  background: rgba(var(--vmu-ov),.035);
+  box-shadow: none;
+  border: 1px dashed rgba(var(--vmu-ov),.22);
+  box-sizing: border-box;
+}
+[data-vmu-dl-row="done"]::before { background: rgba(75,179,75,.09); box-shadow: inset 0 0 0 1px rgba(75,179,75,.32); }
+[data-vmu-dl-row="error"]::before { background: rgba(230,70,70,.09); box-shadow: inset 0 0 0 1px rgba(230,70,70,.36); }
+[data-vmu-dl-row="fetch"]::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  bottom: 1px;
+  width: calc((100% - 16px) * var(--vmu-dl-p, 0));
+  height: 2px;
+  border-radius: 1px;
+  pointer-events: none;
+  background: #2688eb;
+  transition: width .2s ease;
+}
+.vmu-dl-cover {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  border-radius: inherit;
+  pointer-events: none;
+  display: grid;
+  place-items: center;
+  background: rgba(10,12,16,.62);
+  color: #fff;
+  font-family: -apple-system, BlinkMacSystemFont, Roboto, "Helvetica Neue", sans-serif;
+}
+.vmu-dl-cover > * { grid-area: 1 / 1; }
+.vmu-dl-cover[data-s="queued"] { background: rgba(10,12,16,.5); }
+.vmu-dl-cover[data-s="done"] { background: rgba(48,140,48,.8); }
+.vmu-dl-cover[data-s="error"] { background: rgba(200,48,48,.82); }
+.vmu-dl-cover[data-s="done"] svg,
+.vmu-dl-cover[data-s="error"] svg { animation: vmu-dl-pop .28s ease-out; }
+@keyframes vmu-dl-pop { from { transform: scale(.4); opacity: 0; } to { transform: none; opacity: 1; } }
+.vmu-dl-pct {
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -.2px;
+  font-variant-numeric: tabular-nums;
+}
+.vmu-dl-pct small { font-size: 8px; font-weight: 600; margin-left: .5px; opacity: .85; }
 /* New VK playlist modal — row has no buttonGroup; my button shares the
    right "after" slot (data-testid="audiorow-actions", was class
    vkitAudioRow__after before VK hashed it away) with the duration label.
@@ -2018,13 +2117,15 @@ html.vmu-pinmode.vmu-merged section[data-testid="AudioPage_PlayerBlock"] {
   color: var(--vmu-text-2);
   cursor: pointer;
 }
-:is(.vmu-rename-check, .vmu-bulk-editor-scroll) input[type="checkbox"] {
+/* One checkbox style for everything the extension draws (switches and the
+   duplicate toast keep their own). margin is unweighted so a row can still set its own. */
+:where(:where([class*="vmu-"], [id^="vmu-"]) input[type="checkbox"]) { margin: 0; }
+:where([class*="vmu-"], [id^="vmu-"]) input[type="checkbox"]:not(.vmu-toggle input, .vmu-dup-toast-check input) {
   appearance: none;
   -webkit-appearance: none;
   position: relative;
   width: 15px;
   height: 15px;
-  margin: 0;
   flex-shrink: 0;
   border-radius: 4.5px;
   border: 1.5px solid rgba(var(--vmu-ov),0.22);
@@ -2032,9 +2133,9 @@ html.vmu-pinmode.vmu-merged section[data-testid="AudioPage_PlayerBlock"] {
   cursor: pointer;
   transition: background .12s, border-color .12s;
 }
-:is(.vmu-rename-check, .vmu-bulk-editor-scroll) input[type="checkbox"]:hover { border-color: rgba(var(--vmu-ov),0.4); }
-:is(.vmu-rename-check, .vmu-bulk-editor-scroll) input[type="checkbox"]:is(:checked, :indeterminate) { background: #2688eb; border-color: #2688eb; }
-:is(.vmu-rename-check, .vmu-bulk-editor-scroll) input[type="checkbox"]:checked::after {
+:where([class*="vmu-"], [id^="vmu-"]) input[type="checkbox"]:not(.vmu-toggle input, .vmu-dup-toast-check input):hover { border-color: rgba(var(--vmu-ov),0.4); }
+:where([class*="vmu-"], [id^="vmu-"]) input[type="checkbox"]:not(.vmu-toggle input, .vmu-dup-toast-check input):is(:checked, :indeterminate) { background: #2688eb; border-color: #2688eb; }
+:where([class*="vmu-"], [id^="vmu-"]) input[type="checkbox"]:not(.vmu-toggle input, .vmu-dup-toast-check input):checked::after {
   content: '';
   position: absolute;
   left: 4px;
@@ -2045,7 +2146,7 @@ html.vmu-pinmode.vmu-merged section[data-testid="AudioPage_PlayerBlock"] {
   border-width: 0 2px 2px 0;
   transform: rotate(40deg);
 }
-.vmu-bulk-editor-scroll input[type="checkbox"]:indeterminate::after {
+:where([class*="vmu-"], [id^="vmu-"]) input[type="checkbox"]:indeterminate:not(.vmu-toggle input, .vmu-dup-toast-check input)::after {
   content: '';
   position: absolute;
   inset: 5px 2px auto;
@@ -2504,25 +2605,25 @@ html.vmu-pinmode.vmu-merged section[data-testid="AudioPage_PlayerBlock"] {
    name since that hash isn't stable across VK's rebuilds. --vmu-text-hint
    already tracks that same muted shade in both themes, so use it directly
    instead. */
-#vmu-plmake-btn svg,
-#vmu-bulkalb-btn svg,
-#vmu-bulkops-btn svg,
-#vmu-toolbar-settings-btn svg,
-#vmu-toolbar-sc-btn svg { display: block; color: var(--vmu-text-hint); }
+/* (those buttons now live in the side panel, .vmu-dock below) */
 
-/* Chrome/radius/shadow match VK's own dropdown popovers (vkuiPopover),
-   sampled live from the account menu: opaque rgb(41,41,41) background
-   (VK's popovers never use a translucent card — that was our own earlier
-   guess, not what VK actually does), 12px radius, a two-layer shadow (a
-   tight 2px "outline" plus a soft 16px spread), no border. */
+/* ── Audio FX panel («Эквалайзер») ─────────────────────────────────────────
+   Same visual language as the settings window: the window's own background,
+   cards with hairline-separated rows, uppercase card titles, a segmented tab
+   bar with the rail's blue pill, themed selects (vmuEnhanceSelect). Layout:
+   head · toolbar (preset, save, reset, A/B) · tabs · scrolling body of cards. */
 .vmu-audiofx-panel {
   position: fixed;
-  width: 380px;
+  width: 400px;
+  /* one height for every tab: the tabs differ by 200+ px, and with the panel
+     centred on screen each switch used to resize it and move its top */
+  height: min(780px, calc(100dvh - 24px));
   display: none;
   flex-direction: column;
-  background: var(--vmu-panel-bg);
+  background: var(--vmu-panel-bg-95);
+  border: 1px solid rgba(var(--vmu-ov),0.08);
   border-radius: 12px;
-  box-shadow: 0 0 2px rgba(0,0,0,0.3), 0 4px 16px rgba(0,0,0,0.3);
+  box-shadow: 0 0 2px rgba(0,0,0,0.3), 0 12px 36px rgba(0,0,0,0.45);
   font-family: -apple-system, BlinkMacSystemFont, Roboto, "Helvetica Neue", sans-serif;
   font-size: 13px;
   color: var(--vmu-text-2);
@@ -2546,107 +2647,181 @@ html.vmu-pinmode.vmu-merged section[data-testid="AudioPage_PlayerBlock"] {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 10px 12px;
-  border-bottom: 1px solid rgba(var(--vmu-ov),0.06);
-  background: rgba(var(--vmu-ov),0.02);
+  padding: 11px 12px 11px 16px;
+  border-bottom: 1px solid rgba(var(--vmu-ov),0.07);
   cursor: grab;
   touch-action: none;
   user-select: none;
 }
 .vmu-audiofx-head.vmu-dragging { cursor: grabbing; }
-.vmu-audiofx-title { font-size: 12px; color: var(--vmu-text-3); font-weight: 600; flex: 1 1 auto; }
+.vmu-audiofx-title { flex: 1 1 auto; font-size: 14px; font-weight: 600; color: var(--vmu-text); }
 
-.vmu-audiofx-presets-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 12px 0;
-}
-.vmu-audiofx-presets-row .vmu-audiofx-select { flex: 1 1 auto; min-width: 0; }
-
-/* Chain section (order + input/output trim) — applies to the whole signal
-   path regardless of which module tab is open below, so it sits above the
-   tabs instead of being duplicated inside Компрессор/Лимитер. */
-.vmu-audiofx-chain-section {
-  border-bottom: 1px solid rgba(var(--vmu-ov),0.06);
-  padding-bottom: 12px !important;
-}
-
-/* Tab bar — same segmented-control look as .vmu-mode-switch, scaled down
-   (tighter padding/font) so 4 labels fit the panel's 380px width without
-   wrapping ("Компрессор" is the long one). */
-.vmu-audiofx-tabs {
-  display: flex;
-  gap: 2px;
-  margin: 8px 12px 0;
-  background: rgba(var(--vmu-ov),0.06);
+/* toolbar: [Пресет  Базовый ▾] [save] [reset] [A|B] */
+.vmu-fx-toolbar { display: flex; align-items: center; gap: 4px; padding: 12px 12px 0; }
+.vmu-fx-preset-btn {
+  flex: 1 1 auto; min-width: 0;
+  display: flex; align-items: center; gap: 8px;
+  height: 32px; box-sizing: border-box; padding: 0 10px;
+  margin-right: 4px;
+  font-family: inherit; font-size: 13px; text-align: left;
+  color: var(--vmu-text);
+  background: rgba(var(--vmu-ov),0.05);
+  border: 1px solid rgba(var(--vmu-ov),0.12);
   border-radius: 8px;
-  padding: 2px;
-}
-.vmu-audiofx-tabs button {
-  flex: 1 1 0;
-  font-family: inherit;
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--vmu-text-muted);
-  background: transparent;
-  border: none;
-  border-radius: 6px;
-  padding: 5px 2px;
   cursor: pointer;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  transition: background .12s, border-color .12s;
+}
+.vmu-fx-preset-btn:hover { background: rgba(var(--vmu-ov),0.09); }
+.vmu-fx-preset-btn.is-open { border-color: #2688eb; }
+.vmu-fx-preset-btn.is-open .vmu-fx-dd-chevron { transform: rotate(180deg); }
+.vmu-fx-preset-k { flex: none; font-size: 12px; color: var(--vmu-text-dim); }
+.vmu-fx-preset-name { flex: 1 1 auto; min-width: 0; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vmu-fx-ico-btn {
+  flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 32px; height: 32px; padding: 0;
+  color: var(--vmu-text-muted); background: none;
+  border: none; border-radius: 8px; cursor: pointer;
   transition: background .12s, color .12s;
 }
-.vmu-audiofx-tabs button:hover { color: var(--vmu-text-2); }
-.vmu-audiofx-tabs button.active {
-  background: rgba(38,136,235,0.16);
-  color: #2688eb;
+.vmu-fx-ico-btn:hover { background: rgba(var(--vmu-ov),0.07); color: var(--vmu-text); }
+.vmu-fx-ico-btn:focus-visible { outline: 2px solid #2688eb; outline-offset: -2px; }
+.vmu-fx-ico-sm { width: 28px; height: 28px; border-radius: 7px; }
+.vmu-fx-ab-switch {
+  flex: none; display: flex; gap: 2px; margin-left: 4px; padding: 3px;
+  background: rgba(var(--vmu-ov),0.035);
+  border: 1px solid rgba(var(--vmu-ov),0.07);
+  border-radius: 9px;
 }
+.vmu-fx-ab-switch button {
+  width: 26px; height: 24px; padding: 0;
+  font-family: inherit; font-size: 12px; font-weight: 600;
+  color: var(--vmu-text-muted); background: transparent;
+  border: none; border-radius: 6px; cursor: pointer;
+  transition: background .12s, color .12s;
+}
+.vmu-fx-ab-switch button:hover { color: var(--vmu-text-2); background: rgba(var(--vmu-ov),0.06); }
+.vmu-fx-ab-switch button.active { background: rgba(38,136,235,0.16); color: #4a9df0; }
+
+/* tabs: segmented control, green dot = that stage is on */
+.vmu-audiofx-tabs {
+  display: flex; gap: 1px;
+  margin: 10px 12px 0; padding: 3px;
+  background: rgba(var(--vmu-ov),0.035);
+  border: 1px solid rgba(var(--vmu-ov),0.07);
+  border-radius: 11px;
+}
+.vmu-audiofx-tabs button {
+  flex: 1 1 0; min-width: 0;
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  font-family: inherit; font-size: 12.5px; font-weight: 500; white-space: nowrap;
+  color: var(--vmu-text-muted); background: transparent;
+  border: none; border-radius: 8px;
+  padding: 7px 4px; cursor: pointer;
+  transition: background .12s, color .12s;
+}
+.vmu-audiofx-tabs button:hover { color: var(--vmu-text-2); background: rgba(var(--vmu-ov),0.06); }
+.vmu-audiofx-tabs button.active { background: rgba(38,136,235,0.16); color: #4a9df0; }
+.vmu-audiofx-tabs button.is-on::before {
+  content: ''; flex: none; width: 6px; height: 6px; border-radius: 50%;
+  background: #4bb34b; box-shadow: 0 0 0 2px rgba(75,179,75,0.2);
+}
+.vmu-audiofx-tabs button:focus-visible { outline: 2px solid #2688eb; outline-offset: -2px; }
+html.vmu-theme-light .vmu-audiofx-tabs button.active,
+html.vmu-theme-light .vmu-fx-ab-switch button.active,
+html.vmu-theme-light .vmu-fx-preset-cat.active,
+html.vmu-theme-light .vmu-fx-preset-item.active .vmu-fx-preset-item-name { color: #1f6fc6; }
+
 .vmu-audiofx-body {
-  flex: 1 1 auto;
-  overflow-y: auto;
-  padding: 4px 0 10px;
+  flex: 1 1 auto; min-height: 0;
+  display: flex; flex-direction: column; gap: 10px;
+  overflow-y: auto; overscroll-behavior: contain;
+  /* the scrollbar of a long tab must not narrow the content */
+  scrollbar-gutter: stable;
+  padding: 10px 12px 12px;
 }
+/* on a short tab the chain card stays at the bottom instead of floating mid-panel */
+.vmu-fx-card-chain { margin-top: auto; }
 .vmu-audiofx-body::-webkit-scrollbar { width: 4px; }
 .vmu-audiofx-body::-webkit-scrollbar-thumb { background: rgba(var(--vmu-ov),0.14); border-radius: 2px; }
-.vmu-audiofx-section { padding: 10px 16px; }
-.vmu-audiofx-section + .vmu-audiofx-section { border-top: 1px solid rgba(var(--vmu-ov),0.06); }
-.vmu-audiofx-section-title {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 12px;
-  color: var(--vmu-text-faint);
-  font-weight: 600;
-  margin-bottom: 6px;
-}
+/* display comes from here; the tab handler only sets style.display none / '' */
+.vmu-audiofx-tabpage { display: flex; flex-direction: column; gap: 10px; }
+/* a stage that is off: its tab keeps working, it only reads as inactive */
+.vmu-fx-stage .vmu-fx-card > :not(.vmu-fx-card-head) { transition: opacity .15s; }
+.vmu-fx-stage.is-off .vmu-fx-card > :not(.vmu-fx-card-head) { opacity: .5; }
 
-/* Style dropdown (Transparent/Dynamic/Punchy/Allround/Modern/Bus/Safe) —
-   matches the dark chrome of .vmu-slider's thumb color, no native select
-   styling. */
-.vmu-audiofx-select {
-  font-family: inherit;
-  font-size: 12px;
-  color: var(--vmu-text-2);
-  background: rgba(var(--vmu-ov),0.06);
-  border: 1px solid rgba(var(--vmu-ov),0.1);
-  border-radius: 6px;
-  padding: 4px 8px;
-  cursor: pointer;
+/* cards + rows */
+.vmu-fx-card {
+  padding: 0 14px;
+  background: rgba(var(--vmu-ov),0.035);
+  border: 1px solid rgba(var(--vmu-ov),0.07);
+  border-radius: 12px;
 }
-.vmu-audiofx-select:hover { background: rgba(var(--vmu-ov),0.1); }
+.vmu-fx-card-title {
+  padding: 11px 0 3px;
+  font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase;
+  color: var(--vmu-text-dim);
+}
+.vmu-fx-card-head { display: flex; align-items: center; gap: 10px; padding: 11px 0 10px; }
+.vmu-fx-card-info { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.vmu-fx-card-name { font-size: 13.5px; font-weight: 600; color: var(--vmu-text); }
+.vmu-fx-card-sub { font-size: 11.5px; color: var(--vmu-text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vmu-fx-card-tools { flex: none; display: flex; align-items: center; gap: 6px; }
+.vmu-fx-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  min-height: 38px; box-sizing: border-box; padding: 5px 0;
+  border-top: 1px solid rgba(var(--vmu-ov),0.06);
+}
+.vmu-fx-card-title + .vmu-fx-row,
+.vmu-fx-card > .vmu-fx-row:first-child { border-top: none; }
+.vmu-fx-label { font-size: 13px; font-weight: 500; color: var(--vmu-text-2); white-space: nowrap; }
+.vmu-fx-ctl { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.vmu-fx-ctl .vmu-sel { width: 168px; }
+.vmu-fx-ctl .vmu-mode-switch button { padding: 5px 10px; }
+/* label · slider · value · ↺ on one grid, so every slider starts and ends at the same x */
+.vmu-fx-row-slider { display: grid; grid-template-columns: 124px minmax(0, 1fr) 56px 22px; gap: 8px; }
+.vmu-fx-range { width: 100%; }
+.vmu-fx-val { font-size: 12px; color: var(--vmu-text-muted); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+.vmu-fx-reset {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; padding: 0;
+  color: var(--vmu-text-dim); background: none;
+  border: none; border-radius: 6px; cursor: pointer;
+  opacity: 0; transition: opacity .12s, background .12s, color .12s;
+}
+.vmu-fx-row:hover .vmu-fx-reset, .vmu-fx-reset:focus-visible { opacity: 1; }
+.vmu-fx-reset:hover { background: rgba(var(--vmu-ov),0.08); color: var(--vmu-text); }
+.vmu-fx-pill {
+  font-size: 11.5px; font-variant-numeric: tabular-nums; color: var(--vmu-text-muted);
+  background: rgba(var(--vmu-ov),0.06); border-radius: 6px; padding: 3px 7px;
+}
+.vmu-fx-hint { padding: 0 0 12px; font-size: 11.5px; line-height: 1.45; color: var(--vmu-text-dim); }
+
+/* Graph surfaces stay dark in both themes — the canvas drawing (grid,
+   curves, dots, meter traces; drawEqCurve/drawTransferCurve/drawHistoryGraph)
+   is light-on-dark and a <canvas> ignores CSS custom properties. */
+.vmu-fx-scope {
+  margin: 0 0 12px;
+  background: #18191c;
+  border: 1px solid rgba(255,255,255,0.06);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.vmu-audiofx-canvas { display: block; width: 100%; height: 120px; }
+.vmu-fx-scope-eq .vmu-audiofx-canvas { height: 140px; }
+.vmu-audiofx-canvas-history { height: 90px; }
+/* Default cursor before the first hover-driven cursor swap (see
+   wireEqCanvasDrag, which sets grab/grabbing/default inline). */
+.vmu-eq-canvas-interactive { cursor: default; touch-action: none; }
+.vmu-fx-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: -2px 0 12px; font-size: 11.5px; color: var(--vmu-text-muted); }
+.vmu-fx-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.vmu-fx-legend i { width: 8px; height: 8px; border-radius: 50%; }
 
 /* Live gain-reduction meter, fed by VMU_AUDIOFX_METER messages from the
    limiter worklet (~40x/sec). Scaled 0-24dB across the fill width. */
-.vmu-audiofx-meter-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 2px 0 10px;
-}
-.vmu-audiofx-meter-label { font-size: 11px; color: var(--vmu-text-faint); flex-shrink: 0; }
+.vmu-fx-meter-row { display: flex; align-items: center; gap: 10px; padding: 0 0 12px; }
+.vmu-fx-row + .vmu-fx-meter-row, .vmu-fx-stats + .vmu-fx-meter-row { padding-top: 2px; }
+.vmu-fx-meter-label { flex: none; font-size: 12px; color: var(--vmu-text-muted); }
 .vmu-audiofx-meter {
   flex: 1 1 auto;
   height: 6px;
@@ -2657,84 +2832,39 @@ html.vmu-pinmode.vmu-merged section[data-testid="AudioPage_PlayerBlock"] {
 .vmu-audiofx-meter-fill {
   height: 100%;
   width: 0%;
-  background: linear-gradient(90deg, #2688eb, #e6a63c 70%, #e64c4c 92%);
+  background: #2688eb;
   transition: width .05s linear;
 }
-/* True-peak variant — same widget, but the danger zone (near 0 dBTP, the
-   streaming-safe ceiling most mastering engineers care about) starts much
-   further along the bar than gain-reduction's 0-24dB range does. */
-.vmu-audiofx-meter-fill-tp {
-  background: linear-gradient(90deg, #2688eb, #2688eb 80%, #e6a63c 92%, #e64c4c 98%);
-}
-.vmu-audiofx-meter-val {
-  font-size: 11px;
-  color: var(--vmu-text-faint);
-  font-variant-numeric: tabular-nums;
-  min-width: 46px;
-  text-align: right;
-  flex-shrink: 0;
-}
+.vmu-fx-meter-val { flex: none; min-width: 62px; font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; color: var(--vmu-text-2); }
+
+/* loudness read-outs: 2×2 tiles */
+.vmu-fx-stats { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 6px 0 12px; }
+.vmu-fx-stat { display: flex; flex-direction: column; gap: 4px; padding: 9px 11px; background: rgba(var(--vmu-ov),0.045); border-radius: 9px; }
+.vmu-fx-stat-label { font-size: 11.5px; color: var(--vmu-text-dim); white-space: nowrap; }
+.vmu-fx-stat-val { font-size: 15px; font-weight: 600; color: var(--vmu-text); font-variant-numeric: tabular-nums; }
 
 /* 10-band graphic EQ: vertical range inputs in a row, gain labelled by
    frequency underneath (standard ISO 10-band layout), a live dB readout
-   above each slider, and a shared dB axis + 0dB reference line for precise
-   by-eye positioning (mirrors a standard plugin EQ ruler). */
-.vmu-eq-bands-row {
-  display: flex;
-  gap: 8px;
-  padding-top: 4px;
-}
-/* +12/+6/0/-6/-12 ticks, evenly spaced by justify-content:space-between —
-   exact since the slider's linear track maps -12..+12 to 0%..100% and the
-   axis height matches the slider height 1:1. margin-top offsets past the
-   value-label row (12px) + its gap (6px) above each slider, so tick 0
-   ("0") lines up with the slider's own vertical center. */
+   above each slider, and a shared dB axis + 0dB reference line. */
+.vmu-eq-bands-row { display: flex; gap: 6px; padding: 2px 0 10px; }
+/* +12/+6/0/-6/-12 ticks, evenly spaced: the slider's linear track maps
+   -12..+12 to its 90px height 1:1. margin-top skips the value label (12px)
+   and its gap (6px) above each slider, so "0" sits on the slider's middle. */
 .vmu-eq-axis {
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  align-items: flex-end;
-  width: 20px;
-  height: 90px;
-  margin-top: 18px;
-  font-size: 9px;
-  color: var(--vmu-text-hint);
-  font-variant-numeric: tabular-nums;
-  flex-shrink: 0;
+  display: flex; flex-direction: column; justify-content: space-between; align-items: flex-end;
+  flex-shrink: 0; width: 20px; height: 90px; margin-top: 18px;
+  font-size: 9.5px; color: var(--vmu-text-dim); font-variant-numeric: tabular-nums;
 }
-.vmu-eq-bands {
-  position: relative;
-  display: flex;
-  justify-content: space-between;
-  gap: 4px;
-  flex: 1 1 auto;
-}
-/* 4px .vmu-eq-bands-row padding-top + 18px value-label/gap offset + 45px
-   (50% of the 90px slider height) = the slider's vertical midpoint, i.e.
-   0dB — z-index:-1 keeps it visually behind the sliders/thumbs. */
+.vmu-eq-bands { position: relative; display: flex; justify-content: space-between; gap: 2px; flex: 1 1 auto; }
+/* 12px value label + 6px gap + 45px (half the slider) = the 0 dB line,
+   measured from the top of .vmu-eq-bands, its containing block */
 .vmu-eq-zero-line {
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 67px;
-  height: 1px;
-  background: rgba(var(--vmu-ov),0.18);
-  z-index: -1;
-  pointer-events: none;
+  position: absolute; left: 0; right: 0; top: 63px; height: 1px;
+  background: rgba(var(--vmu-ov),0.16);
+  z-index: -1; pointer-events: none;
 }
-.vmu-eq-band {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 6px;
-}
-.vmu-eq-band-val {
-  font-size: 10px;
-  line-height: 12px;
-  height: 12px;
-  color: var(--vmu-text-muted);
-  font-variant-numeric: tabular-nums;
-}
+.vmu-eq-band { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.vmu-eq-band-val { height: 12px; font-size: 10.5px; line-height: 12px; color: var(--vmu-text-2); font-variant-numeric: tabular-nums; }
 .vmu-eq-band-slider {
   -webkit-appearance: slider-vertical;
   appearance: slider-vertical;
@@ -2745,370 +2875,115 @@ html.vmu-pinmode.vmu-merged section[data-testid="AudioPage_PlayerBlock"] {
   background: transparent;
   cursor: pointer;
 }
-.vmu-eq-band-slider::-webkit-slider-runnable-track {
-  width: 4px;
-  background: rgba(var(--vmu-ov),0.12);
-  border-radius: 2px;
-}
+.vmu-eq-band-slider::-webkit-slider-runnable-track { width: 4px; background: rgba(var(--vmu-ov),0.12); border-radius: 2px; }
 .vmu-eq-band-slider::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  width: 14px;
-  height: 14px;
-  background: #2688eb;
-  border-radius: 50%;
-  cursor: pointer;
-  border: none;
+  width: 14px; height: 14px; margin-left: -5px;
+  background: #2688eb; border: none; border-radius: 50%;
   box-shadow: 0 1px 3px rgba(0,0,0,0.3);
-  margin-left: -5px;
-}
-.vmu-eq-band-slider::-moz-range-thumb {
-  width: 14px;
-  height: 14px;
-  background: #2688eb;
-  border-radius: 50%;
   cursor: pointer;
-  border: none;
 }
+.vmu-eq-band-slider::-moz-range-thumb { width: 14px; height: 14px; background: #2688eb; border: none; border-radius: 50%; cursor: pointer; }
 .vmu-eq-band-slider:hover::-webkit-slider-thumb { background: #3d97f0; }
-.vmu-eq-band-freq {
-  font-size: 10px;
-  color: var(--vmu-text-hint);
-  font-variant-numeric: tabular-nums;
-}
-.vmu-eq-band-q {
-  font-size: 9px;
-  color: var(--vmu-text-hint);
-  opacity: 0.7;
-  font-variant-numeric: tabular-nums;
-}
-/* Gain/freq/Q readouts are contenteditable (see wireInlineBandEdit in
-   content.js) — click one, type an exact value, Enter/blur commits it. The
-   dashed underline is the only static "this is editable" cue since these
-   sit right next to the (non-editable) slider itself; the solid highlight
-   only appears once actually focused, so nothing looks "active" at rest. */
-.vmu-eq-editable {
-  cursor: text;
-  border-radius: 2px;
-  padding: 0 2px;
-  margin: 0 -2px;
-  border-bottom: 1px dashed transparent;
-}
-.vmu-eq-editable:hover {
-  border-bottom-color: rgba(var(--vmu-ov),0.35);
-}
-.vmu-eq-editable:focus {
-  outline: none;
-  background: rgba(38,136,235,0.16);
-  border-bottom-color: transparent;
-}
+.vmu-eq-band-freq { font-size: 10.5px; font-weight: 600; color: var(--vmu-text-muted); font-variant-numeric: tabular-nums; }
+.vmu-eq-band-q { margin-top: -4px; font-size: 9.5px; color: var(--vmu-text-dim); font-variant-numeric: tabular-nums; }
+/* Gain/freq/Q readouts are contenteditable (wireInlineBandEdit) — the
+   dashed underline on hover is the "this is editable" cue. */
+.vmu-eq-editable { cursor: text; border-radius: 3px; padding: 0 2px; margin: 0 -2px; border-bottom: 1px dashed transparent; }
+.vmu-eq-editable:hover { border-bottom-color: rgba(var(--vmu-ov),0.35); }
+.vmu-eq-editable:focus { outline: none; background: rgba(38,136,235,0.16); border-bottom-color: transparent; }
 
-/* ── Audio FX: preset browser (search/category/tags) + A/B switch ─────────── */
-.vmu-fx-preset-toggle-btn {
-  display: flex;
-  align-items: center;
-  text-align: left;
-  overflow: hidden;
-}
-.vmu-fx-preset-toggle-btn span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.vmu-fx-ab-switch {
-  display: flex;
-  gap: 2px;
-  background: rgba(var(--vmu-ov),0.06);
-  border-radius: 6px;
-  padding: 2px;
-  flex-shrink: 0;
-}
-.vmu-fx-ab-switch button {
-  font-family: inherit;
-  font-size: 11px;
-  font-weight: 600;
-  width: 20px;
-  color: var(--vmu-text-muted);
-  background: transparent;
-  border: none;
-  border-radius: 4px;
-  padding: 3px 0;
-  cursor: pointer;
-  transition: background .12s, color .12s;
-}
-.vmu-fx-ab-switch button:hover { color: var(--vmu-text-2); }
-.vmu-fx-ab-switch button.active { background: rgba(38,136,235,0.16); color: #2688eb; }
-
-/* Its own floating window (content.js attachAudioFxHandlers' openPresetBrowser),
-   not an inline section of the equalizer panel any more — opening it used to push
-   the chain/tabs/sliders below it down the panel's own scroll area every time.
-   position:fixed + JS-computed left/top/width/maxHeight, same anchor-under-the-
-   button approach as .vmu-sel-list; z-index above the equalizer panel's own 500
-   (it has to float over it) but still well under VK's overlay system (1100), same
-   reasoning as .vmu-audiofx-panel's own z-index comment. */
+/* ── Audio FX: preset browser (search/category/tags) + save form ────────────
+   The browser is its own floating window (attachAudioFxHandlers'
+   openPresetBrowser), position:fixed + JS-computed left/top/width/maxHeight,
+   z-index above the panel's 500, still under VK's overlay system (1100). */
 .vmu-fx-preset-browser {
-  /* display is NOT set here — content.js's open/closePresetBrowser toggle the
-     element's own inline style.display between '' and 'none' (same as the
-     template's initial style="display:none"); a display rule here would win
-     back over style.display = '' and the window could never open again. */
+  /* display is NOT set here — content.js toggles the inline style.display
+     between '' and 'none'; a display rule here would win back over '' */
   position: fixed;
   z-index: 600;
   box-sizing: border-box;
   background: var(--vmu-panel-bg);
   border: 1px solid rgba(var(--vmu-ov),0.08);
-  border-radius: 10px;
-  box-shadow: 0 0 2px rgba(0,0,0,0.3), 0 4px 16px rgba(0,0,0,0.35);
+  border-radius: 12px;
+  box-shadow: 0 0 2px rgba(0,0,0,0.3), 0 8px 24px rgba(0,0,0,0.4);
   padding: 8px;
 }
-.vmu-fx-preset-search {
+.vmu-fx-preset-search, .vmu-fx-preset-input {
   width: 100%;
   box-sizing: border-box;
   font-family: inherit;
-  font-size: 12px;
-  color: var(--vmu-text-2);
+  font-size: 13px;
+  color: var(--vmu-text);
   background: rgba(var(--vmu-ov),0.06);
-  border: 1px solid rgba(var(--vmu-ov),0.1);
-  border-radius: 6px;
-  padding: 5px 8px;
-  margin-bottom: 6px;
+  border: 1px solid rgba(var(--vmu-ov),0.12);
+  border-radius: 8px;
+  padding: 7px 10px;
+  outline: none;
+  transition: border-color .12s, background .12s;
 }
-.vmu-fx-preset-search::placeholder { color: var(--vmu-text-hint); }
-.vmu-fx-preset-cats {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  margin-bottom: 6px;
-}
+.vmu-fx-preset-search:focus, .vmu-fx-preset-input:focus { border-color: #2688eb; }
+.vmu-fx-preset-search::placeholder, .vmu-fx-preset-input::placeholder { color: var(--vmu-text-dim); }
+.vmu-fx-preset-search { margin-bottom: 8px; }
+.vmu-fx-preset-cats { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 6px; }
 .vmu-fx-preset-cat {
-  font-family: inherit;
-  font-size: 10.5px;
-  color: var(--vmu-text-muted);
-  background: rgba(var(--vmu-ov),0.06);
-  border: none;
-  border-radius: 10px;
-  padding: 3px 9px;
-  cursor: pointer;
+  font-family: inherit; font-size: 11.5px; font-weight: 500;
+  color: var(--vmu-text-muted); background: rgba(var(--vmu-ov),0.06);
+  border: none; border-radius: 7px; padding: 4px 9px; cursor: pointer;
   transition: background .12s, color .12s;
 }
 .vmu-fx-preset-cat:hover { color: var(--vmu-text-2); }
-.vmu-fx-preset-cat.active { background: rgba(38,136,235,0.16); color: #2688eb; }
-.vmu-fx-preset-list {
-  max-height: 180px;
-  overflow-y: auto;
-}
+.vmu-fx-preset-cat.active { background: rgba(38,136,235,0.16); color: #4a9df0; }
+.vmu-fx-preset-list { max-height: 180px; overflow-y: auto; overscroll-behavior: contain; }
 .vmu-fx-preset-list::-webkit-scrollbar { width: 4px; }
 .vmu-fx-preset-list::-webkit-scrollbar-thumb { background: rgba(var(--vmu-ov),0.14); border-radius: 2px; }
-.vmu-fx-preset-item {
-  padding: 6px 6px;
-  border-radius: 6px;
-  cursor: pointer;
-}
-.vmu-fx-preset-item:hover { background: rgba(var(--vmu-ov),0.05); }
+.vmu-fx-preset-item { padding: 7px 8px; border-radius: 7px; cursor: pointer; }
+.vmu-fx-preset-item:hover { background: rgba(var(--vmu-ov),0.06); }
 .vmu-fx-preset-item.active { background: rgba(38,136,235,0.16); }
-.vmu-fx-preset-item-main {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.vmu-fx-preset-item-name {
-  font-size: 12px;
-  color: var(--vmu-text-2);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  flex: 1 1 auto;
-  min-width: 0;
-}
-.vmu-fx-preset-item-cat {
-  font-size: 10px;
-  color: var(--vmu-text-faint-3);
-  flex-shrink: 0;
-}
+.vmu-fx-preset-item-main { display: flex; align-items: center; gap: 6px; }
+.vmu-fx-preset-item-name { flex: 1 1 auto; min-width: 0; font-size: 13px; color: var(--vmu-text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vmu-fx-preset-item.active .vmu-fx-preset-item-name { color: #4a9df0; }
+.vmu-fx-preset-item-cat { flex-shrink: 0; font-size: 11px; color: var(--vmu-text-dim); }
 .vmu-fx-preset-item-del {
-  font-family: inherit;
-  font-size: 11px;
-  color: var(--vmu-text-faint-3);
-  background: transparent;
-  border: none;
-  border-radius: 4px;
-  width: 18px;
-  height: 18px;
-  flex-shrink: 0;
-  cursor: pointer;
+  flex-shrink: 0; width: 20px; height: 20px;
+  font-family: inherit; font-size: 11px;
+  color: var(--vmu-text-dim); background: transparent;
+  border: none; border-radius: 5px; cursor: pointer;
+  opacity: 0; transition: opacity .12s, background .12s, color .12s;
 }
+.vmu-fx-preset-item:hover .vmu-fx-preset-item-del, .vmu-fx-preset-item-del:focus-visible { opacity: 1; }
 .vmu-fx-preset-item-del:hover { background: rgba(230,76,76,0.2); color: #e64c4c; }
-.vmu-fx-preset-item-tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 3px;
-  margin-top: 3px;
-}
-.vmu-fx-preset-tag {
-  font-size: 9.5px;
-  color: var(--vmu-text-faint-2);
-  background: rgba(var(--vmu-ov),0.05);
-  border-radius: 8px;
-  padding: 1px 6px;
-}
-.vmu-fx-preset-empty {
-  font-size: 11px;
-  color: var(--vmu-text-hint);
-  text-align: center;
-  padding: 10px 0;
-}
+.vmu-fx-preset-item-tags { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 4px; }
+.vmu-fx-preset-tag { font-size: 10.5px; color: var(--vmu-text-muted); background: rgba(var(--vmu-ov),0.06); border-radius: 5px; padding: 1px 6px; }
+.vmu-fx-preset-empty { padding: 12px 0; font-size: 12px; text-align: center; color: var(--vmu-text-dim); }
 
 .vmu-fx-preset-saveform {
-  margin: 8px 12px 0;
-  background: rgba(var(--vmu-ov),0.03);
-  border: 1px solid rgba(var(--vmu-ov),0.08);
-  border-radius: 8px;
-  padding: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  display: flex; flex-direction: column; gap: 8px;
+  margin: 10px 12px 0; padding: 0 12px 12px;
+  background: rgba(var(--vmu-ov),0.035);
+  border: 1px solid rgba(var(--vmu-ov),0.07);
+  border-radius: 12px;
 }
-.vmu-fx-preset-input {
-  width: 100%;
-  box-sizing: border-box;
-  font-family: inherit;
-  font-size: 12px;
-  color: var(--vmu-text-2);
-  background: rgba(var(--vmu-ov),0.06);
-  border: 1px solid rgba(var(--vmu-ov),0.1);
-  border-radius: 6px;
-  padding: 5px 8px;
+.vmu-fx-preset-saveform .vmu-fx-card-title { padding-bottom: 0; }
+.vmu-fx-preset-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.vmu-fx-preset-saveform-actions { display: flex; justify-content: flex-end; gap: 6px; padding-top: 2px; }
+.vmu-fx-btn {
+  font-family: inherit; font-size: 12.5px; font-weight: 500;
+  color: var(--vmu-text-2); background: rgba(var(--vmu-ov),0.08);
+  border: none; border-radius: 8px; padding: 7px 14px; cursor: pointer;
+  transition: background .12s, color .12s;
 }
-.vmu-fx-preset-input::placeholder { color: var(--vmu-text-hint); }
-.vmu-fx-preset-saveform-actions {
-  display: flex;
-  gap: 6px;
-  justify-content: flex-end;
-}
-.vmu-fx-preset-btn-primary, .vmu-fx-preset-btn-secondary {
-  font-family: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  padding: 5px 12px;
-  cursor: pointer;
-  transition: background .12s, border-color .12s, color .12s;
-}
-.vmu-fx-preset-btn-primary { background: transparent; color: #2688eb; border-color: rgba(38,136,235,0.4); }
-.vmu-fx-preset-btn-primary:hover { background: rgba(38,136,235,0.14); border-color: rgba(38,136,235,0.75); color: #fff; }
-.vmu-fx-preset-btn-secondary { background: rgba(var(--vmu-ov),0.06); color: var(--vmu-text-muted); }
-.vmu-fx-preset-btn-secondary:hover { background: rgba(var(--vmu-ov),0.1); color: var(--vmu-text-2); }
+.vmu-fx-btn:hover { background: rgba(var(--vmu-ov),0.14); color: var(--vmu-text); }
+.vmu-fx-btn-primary { background: #2688eb; color: #fff; }
+.vmu-fx-btn-primary:hover { background: #3d97f0; color: #fff; }
 
-/* ── Audio FX: transfer-curve / history canvases ───────────────────────────── */
-/* Fixed dark "scope" surface in both themes — deliberately NOT themed via
-   --vmu-ov/--vmu-panel-bg. The canvas drawing itself (grid lines, curve,
-   live dot, meter traces — see drawTransferCurve/drawHistoryGraph in
-   content.js) is all hardcoded light-on-dark, since a <canvas> ignores CSS
-   custom properties entirely; a light theme's white/light wrapper would
-   wash all of that out to near-invisible against its own background,
-   which is exactly what made this panel "blend together". */
-.vmu-audiofx-canvas-wrap {
-  margin: 4px 0 10px;
-  background: #16171a;
-  border: 1px solid rgba(255,255,255,0.08);
-  border-radius: 8px;
-  overflow: hidden;
-}
-.vmu-audiofx-canvas {
-  display: block;
-  width: 100%;
-  height: 120px;
-}
-.vmu-audiofx-canvas-history { height: 80px; }
-/* Default cursor before the first hover-driven cursor swap (see
-   wireEqCanvasDrag in content.js, which sets grab/grabbing/default inline
-   once the pointer actually moves over the canvas). */
-.vmu-eq-canvas-interactive { cursor: default; touch-action: none; }
-.vmu-fx-history-legend {
-  display: flex;
-  gap: 12px;
-  font-size: 10.5px;
-  color: var(--vmu-text-faint);
-  margin: -4px 0 10px;
-}
-.vmu-fx-history-legend span { display: flex; align-items: center; gap: 4px; }
-.vmu-fx-legend-dot {
-  display: inline-block;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-}
-
-/* ── Audio FX: custom cascading dropdown (Style / Oversampling) ─────────────
-   Replaces the native <select> — its popup is unstyleable OS chrome — with a
-   button + absolutely-positioned option list that matches the panel's own
-   dark popover look (same opaque rgb(41,41,41)/shadow recipe as
-   .vmu-audiofx-panel), selected row highlighted solid blue, others dimmed. */
-.vmu-fx-dd { position: relative; }
-.vmu-fx-dd-btn {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  width: 100%;
-  font-family: inherit;
-  font-size: 12px;
-  color: var(--vmu-text-2);
-  background: rgba(var(--vmu-ov),0.06);
-  border: 1px solid rgba(var(--vmu-ov),0.1);
-  border-radius: 6px;
-  padding: 4px 8px;
-  cursor: pointer;
-  text-align: left;
-}
-.vmu-fx-dd-btn:hover { background: rgba(var(--vmu-ov),0.1); }
-.vmu-fx-dd-btn span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+/* chevron of the themed selects (vmuEnhanceSelect) and of the preset button */
 .vmu-fx-dd-chevron {
   flex-shrink: 0;
   color: var(--vmu-text-muted);
   transition: transform .12s;
 }
-.vmu-fx-dd-open .vmu-fx-dd-chevron { transform: rotate(180deg); }
-.vmu-fx-dd-list {
-  position: absolute;
-  top: calc(100% + 4px);
-  right: 0;
-  min-width: 140px;
-  background: var(--vmu-panel-bg);
-  border-radius: 10px;
-  box-shadow: 0 0 2px rgba(0,0,0,0.3), 0 4px 16px rgba(0,0,0,0.35);
-  padding: 4px;
-  max-height: 220px;
-  overflow-y: auto;
-  z-index: 10;
-}
-.vmu-fx-dd-list::-webkit-scrollbar { width: 4px; }
-.vmu-fx-dd-list::-webkit-scrollbar-thumb { background: rgba(var(--vmu-ov),0.14); border-radius: 2px; }
-.vmu-fx-dd-item {
-  display: block;
-  width: 100%;
-  font-family: inherit;
-  font-size: 12.5px;
-  font-weight: 500;
-  text-align: left;
-  color: var(--vmu-text-ddinactive);
-  background: transparent;
-  border: none;
-  border-radius: 6px;
-  padding: 7px 10px;
-  cursor: pointer;
-  transition: background .1s, color .1s;
-}
-.vmu-fx-dd-item:hover { background: rgba(var(--vmu-ov),0.06); color: var(--vmu-text-2); }
-.vmu-fx-dd-item.active {
-  background: rgba(38,136,235,0.16);
-  color: #2688eb;
-}
-.vmu-fx-dd-item.active:hover { background: rgba(38,136,235,0.26); }
 
 /* ── Light theme: stronger fills for "chrome" controls ────────────────────
    The rgba(var(--vmu-ov), X) overlay trick reuses the same low alpha tuned
@@ -3121,7 +2996,6 @@ html.vmu-pinmode.vmu-merged section[data-testid="AudioPage_PlayerBlock"] {
    a real border, since a shadow alone doesn't read as crisply against VK's
    light page background as it does against the dark one. */
 html.vmu-theme-light .vmu-audiofx-panel,
-html.vmu-theme-light .vmu-fx-dd-list,
 html.vmu-theme-light #vmu-issue-panel,
 html.vmu-theme-light .vmu-check-panel,
 html.vmu-theme-light #vmu-upload-side,
@@ -3129,8 +3003,7 @@ html.vmu-theme-light .vmu-dlp-floating,
 html.vmu-theme-light .vmu-dup-toast {
   border: 1px solid rgba(0,0,0,0.1);
 }
-html.vmu-theme-light .vmu-audiofx-select,
-html.vmu-theme-light .vmu-fx-dd-btn,
+html.vmu-theme-light .vmu-fx-preset-btn,
 html.vmu-theme-light .vmu-fx-preset-search,
 html.vmu-theme-light .vmu-fx-preset-input,
 html.vmu-theme-light .vmu-fx-preset-browser,
@@ -3149,8 +3022,7 @@ html.vmu-theme-light .vmu-audiofx-meter,
 html.vmu-theme-light .vmu-eq-band-slider::-webkit-slider-runnable-track {
   background: #e7e9ec;
 }
-html.vmu-theme-light .vmu-audiofx-select:hover,
-html.vmu-theme-light .vmu-fx-dd-btn:hover,
+html.vmu-theme-light .vmu-fx-preset-btn:hover,
 html.vmu-theme-light .vmu-fx-preset-cat:hover,
 html.vmu-theme-light .vmu-check-copy:hover {
   background: #dfe1e5;
@@ -3356,6 +3228,217 @@ html.vmu-theme-light .vmu-notice { border: 1px solid rgba(0,0,0,0.1); }
 .vmu-notice-bar { height: 4px; background: rgba(var(--vmu-ov),0.12); border-radius: 2px; overflow: hidden; }
 .vmu-notice-bar-fill { height: 100%; background: #2688eb; transition: width .18s ease; }
 
+/* ── Single-track download panel (#vmu-dlq, content.js soloDl*) ──────────────
+   Bottom left, clear of the centred notices: one card per track with its
+   stage (Ссылка → Скачивание → Сохранение), a progress bar, size / speed /
+   time left, and a plain-words explanation with «Повторить» on failure. */
+.vmu-dlq {
+  position: fixed;
+  left: 20px;
+  bottom: 20px;
+  z-index: 999999;
+  width: 384px;
+  max-width: calc(100vw - 32px);
+  display: flex;
+  flex-direction: column;
+  background: var(--vmu-panel-bg-95);
+  color: var(--vmu-text);
+  border: 1px solid rgba(var(--vmu-ov),.08);
+  border-radius: 14px;
+  box-shadow: 0 14px 40px rgba(0,0,0,.42), 0 2px 6px rgba(0,0,0,.2);
+  font-family: -apple-system, BlinkMacSystemFont, Roboto, "Helvetica Neue", sans-serif;
+  box-sizing: border-box;
+  overflow: hidden;
+  opacity: 0;
+  transform: translateY(14px);
+  transition: transform .26s cubic-bezier(.2,.8,.3,1), opacity .2s ease;
+}
+html.vmu-theme-light .vmu-dlq { border-color: rgba(0,0,0,.1); box-shadow: 0 12px 36px rgba(0,0,0,.14), 0 1px 3px rgba(0,0,0,.08); }
+.vmu-dlq.is-shown { opacity: 1; transform: none; }
+.vmu-dlq *, .vmu-dlq *::before, .vmu-dlq *::after { box-sizing: border-box; }
+.vmu-dlq button { font: inherit; color: inherit; background: none; border: 0; padding: 0; margin: 0; cursor: pointer; }
+.vmu-dlq [hidden] { display: none !important; }
+
+.vmu-dlq-head { display: flex; align-items: center; gap: 10px; padding: 10px 8px 10px 12px; }
+.vmu-dlq-head-ico {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: rgba(38,136,235,.16);
+  color: #4a9df0;
+}
+.vmu-dlq[data-mode="done"] .vmu-dlq-head-ico { background: rgba(75,179,75,.16); color: #4bb34b; }
+.vmu-dlq[data-mode="error"] .vmu-dlq-head-ico { background: rgba(230,70,70,.16); color: #ff6b6b; }
+.vmu-dlq[data-mode="idle"] .vmu-dlq-head-ico { background: rgba(var(--vmu-ov),.08); color: var(--vmu-text-muted); }
+.vmu-dlq[data-mode="busy"] .vmu-dlq-head-ico svg { animation: vmu-dlq-drop 1.6s ease-in-out infinite; }
+@keyframes vmu-dlq-drop { 0%, 100% { transform: translateY(-1.5px); } 50% { transform: translateY(1.5px); } }
+.vmu-dlq-head-txt { flex: 1 1 auto; min-width: 0; }
+.vmu-dlq-title { font-size: 13.5px; font-weight: 600; line-height: 18px; }
+.vmu-dlq-sum { font-size: 12px; line-height: 16px; color: var(--vmu-text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vmu-dlq .vmu-dlq-hbtn {
+  flex: none;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  color: var(--vmu-text-muted);
+  transition: background .12s, color .12s;
+}
+.vmu-dlq .vmu-dlq-hbtn:hover { background: rgba(var(--vmu-ov),.08); color: var(--vmu-text); }
+.vmu-dlq .vmu-dlq-ibtn {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  color: var(--vmu-text-dim);
+  transition: background .12s, color .12s;
+}
+.vmu-dlq .vmu-dlq-ibtn:hover { background: rgba(var(--vmu-ov),.08); color: var(--vmu-text); }
+.vmu-dlq .vmu-dlq-ibtn.is-stop:hover { background: rgba(230,70,70,.14); color: #ff6b6b; }
+.vmu-dlq-collapse svg { transition: transform .2s; }
+.vmu-dlq.is-collapsed .vmu-dlq-collapse svg { transform: rotate(180deg); }
+.vmu-dlq-total { height: 3px; margin: -2px 12px 10px; border-radius: 2px; background: rgba(var(--vmu-ov),.1); overflow: hidden; }
+.vmu-dlq-total i { display: block; height: 100%; width: 0; background: #2688eb; transition: width .25s ease; }
+
+.vmu-dlq-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  max-height: min(400px, 55vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-top: 1px solid rgba(var(--vmu-ov),.07);
+  scrollbar-width: thin;
+}
+.vmu-dlq.is-collapsed .vmu-dlq-list { display: none; }
+.vmu-dlq-item {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr);
+  gap: 11px;
+  padding: 8px 8px 9px;
+  border-radius: 10px;
+  transition: background .2s, opacity .2s;
+}
+.vmu-dlq-item:is([data-state="link"], [data-state="fetch"], [data-state="build"], [data-state="save"]) { background: rgba(38,136,235,.08); }
+.vmu-dlq-item[data-state="error"] { background: rgba(230,70,70,.08); }
+.vmu-dlq-item[data-state="cancelled"] { opacity: .6; }
+
+.vmu-dlq-cover {
+  position: relative;
+  width: 40px;
+  height: 40px;
+  border-radius: 8px;
+  background: rgba(var(--vmu-ov),.08);
+  color: var(--vmu-text-dim);
+  display: grid;
+  place-items: center;
+}
+.vmu-dlq-cover img { width: 100%; height: 100%; border-radius: inherit; object-fit: cover; display: block; }
+.vmu-dlq-badge {
+  position: absolute;
+  right: -5px;
+  bottom: -5px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  border: 2px solid var(--vmu-panel-bg-95);
+  background: #5d5f61;
+  color: #fff;
+}
+.vmu-dlq-badge:empty { display: none; }
+.vmu-dlq-badge svg { width: 11px; height: 11px; }
+.vmu-dlq-item[data-state="done"] .vmu-dlq-badge { background: #4bb34b; }
+.vmu-dlq-item[data-state="error"] .vmu-dlq-badge { background: #e64646; }
+
+.vmu-dlq-main { min-width: 0; display: flex; flex-direction: column; }
+.vmu-dlq-top { display: flex; align-items: flex-start; gap: 6px; }
+.vmu-dlq .vmu-dlq-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  text-align: left;
+  border-radius: 6px;
+}
+.vmu-dlq-t { font-size: 13px; font-weight: 600; line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vmu-dlq-a { font-size: 12px; line-height: 16px; color: var(--vmu-text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vmu-dlq-name:hover .vmu-dlq-t { text-decoration: underline; text-underline-offset: 2px; }
+.vmu-dlq-acts { flex: none; display: flex; gap: 2px; margin: -2px -2px 0 0; }
+
+.vmu-dlq-steps { display: flex; align-items: center; margin-top: 8px; font-size: 11.5px; line-height: 14px; color: var(--vmu-text-dim); }
+.vmu-dlq-item:is([data-state="queued"], [data-state="done"], [data-state="cancelled"]) .vmu-dlq-steps { display: none; }
+.vmu-dlq-step { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.vmu-dlq-step i { flex: none; width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid rgba(var(--vmu-ov),.28); }
+.vmu-dlq-conn { flex: 1 1 10px; min-width: 8px; max-width: 26px; height: 1px; margin: 0 6px; background: rgba(var(--vmu-ov),.16); }
+.vmu-dlq-step.is-done { color: var(--vmu-text-muted); }
+.vmu-dlq-step.is-done i { background: #4bb34b; border-color: #4bb34b; }
+.vmu-dlq-step.is-cur { color: var(--vmu-text); font-weight: 500; }
+.vmu-dlq-step.is-cur i { background: #2688eb; border-color: #2688eb; animation: vmu-dlq-pulse 1.4s ease-in-out infinite; }
+@keyframes vmu-dlq-pulse { 0%, 100% { box-shadow: 0 0 0 2px rgba(38,136,235,.3); } 50% { box-shadow: 0 0 0 5px rgba(38,136,235,.06); } }
+.vmu-dlq-step.is-err { color: #ff6b6b; font-weight: 500; }
+.vmu-dlq-step.is-err i { background: #e64646; border-color: #e64646; }
+
+.vmu-dlq-bar { position: relative; height: 4px; margin-top: 8px; border-radius: 2px; background: rgba(var(--vmu-ov),.1); overflow: hidden; }
+.vmu-dlq-bar i { position: absolute; left: 0; top: 0; bottom: 0; width: 0; border-radius: inherit; background: #2688eb; transition: width .2s ease; }
+.vmu-dlq-bar.is-indet i { width: 32%; animation: vmu-dlq-indet 1.2s ease-in-out infinite; }
+@keyframes vmu-dlq-indet { from { left: -32%; } to { left: 100%; } }
+.vmu-dlq-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--vmu-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.vmu-dlq-meta:empty { display: none; }
+.vmu-dlq-meta span + span::before { content: "·"; margin: 0 6px; color: var(--vmu-text-dim); }
+.vmu-dlq-pct { color: var(--vmu-text); font-weight: 600; }
+/* time left sits at the right end of the line when it fits */
+.vmu-dlq-meta .vmu-dlq-eta { margin-left: auto; padding-left: 8px; }
+.vmu-dlq-meta .vmu-dlq-eta::before { content: none; }
+.vmu-dlq-ok { color: #4bb34b; font-weight: 500; }
+
+.vmu-dlq-err { display: flex; flex-direction: column; gap: 3px; margin-top: 7px; }
+.vmu-dlq-err-t { font-size: 12.5px; line-height: 17px; font-weight: 600; color: #ff6b6b; }
+.vmu-dlq-err-h { font-size: 12px; line-height: 16px; color: var(--vmu-text-2); }
+.vmu-dlq-err-raw { font-size: 11px; line-height: 15px; color: var(--vmu-text-dim); word-break: break-word; user-select: text; }
+.vmu-dlq .vmu-dlq-retry {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  margin-top: 5px;
+  padding: 0 12px;
+  border-radius: 8px;
+  background: rgba(38,136,235,.16);
+  color: #4a9df0;
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: background .12s;
+}
+.vmu-dlq .vmu-dlq-retry:hover { background: rgba(38,136,235,.26); }
+
+html.vmu-theme-light .vmu-dlq-head-ico { color: #1f6fc6; }
+html.vmu-theme-light .vmu-dlq[data-mode="error"] .vmu-dlq-head-ico,
+html.vmu-theme-light .vmu-dlq-err-t,
+html.vmu-theme-light .vmu-dlq-step.is-err,
+html.vmu-theme-light .vmu-dlq .vmu-dlq-ibtn.is-stop:hover { color: #d13b3b; }
+html.vmu-theme-light .vmu-dlq[data-mode="done"] .vmu-dlq-head-ico,
+html.vmu-theme-light .vmu-dlq-ok { color: #2f8f2f; }
+html.vmu-theme-light .vmu-dlq .vmu-dlq-retry { color: #1f6fc6; }
+html.vmu-theme-light .vmu-dlq-badge { background: #8a8d92; }
+
 /* ── Settings tabs ─────────────────────────────────────────────────────────── */
 .vmu-settings-tabs {
   display: flex;
@@ -3519,6 +3602,251 @@ html.vmu-theme-light .vmu-notice { border: 1px solid rgba(0,0,0,0.1); }
   color: var(--vmu-text-hint-2);
   text-align: right;
 }
+
+/* ── Audio proc pane («Обработка аудио» in settings) ──────────────────────────
+   Summary card on top (master switch, chips of enabled ops, actions), three
+   sub-tabs, collapsible groups of ops; an op's parameters open under it only
+   while it is on. While the global settings search runs every sub-tab and
+   group is shown, so matches are never hidden in a collapsed place. */
+.vmu-proc { display: flex; flex-direction: column; gap: 12px; }
+.vmu-proc [hidden] { display: none !important; }
+/* header card: [title + status line] … [open][save] | [switch]
+               [chips of enabled ops, one scrolling line]   [Сбросить] */
+.vmu-proc-head { overflow: hidden; }
+.vmu-proc-head-main { display: flex; align-items: center; gap: 14px; padding: 12px 12px 12px 16px; }
+.vmu-proc-head-info { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1 1 auto; }
+.vmu-proc-head-title { font-size: 13.5px; font-weight: 600; color: var(--vmu-text); line-height: 1.3; }
+.vmu-proc-head-status {
+  display: flex; align-items: center; gap: 7px;
+  font-size: 12px; color: var(--vmu-text-dim); line-height: 1.3;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.vmu-proc-head-status::before {
+  content: ''; flex: none; width: 7px; height: 7px; border-radius: 50%;
+  background: rgba(var(--vmu-ov),0.28);
+  transition: background .15s, box-shadow .15s;
+}
+.vmu-proc-head.is-on .vmu-proc-head-status { color: var(--vmu-text-muted); }
+.vmu-proc-head.is-on .vmu-proc-head-status::before { background: #4bb34b; box-shadow: 0 0 0 3px rgba(75,179,75,0.18); }
+.vmu-proc-head-tools { display: flex; align-items: center; gap: 4px; flex: none; }
+.vmu-proc-ico-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 30px; height: 30px; padding: 0;
+  color: var(--vmu-text-muted); background: none;
+  border: none; border-radius: 8px; cursor: pointer;
+  transition: background .12s, color .12s;
+}
+.vmu-proc-ico-btn:hover { background: rgba(var(--vmu-ov),0.07); color: var(--vmu-text); }
+.vmu-proc-ico-btn:focus-visible { outline: 2px solid #2688eb; outline-offset: 1px; }
+.vmu-proc-head-sep { width: 1px; height: 18px; margin: 0 8px 0 6px; background: rgba(var(--vmu-ov),0.1); }
+
+/* one line of constant height: toggling an operation must not resize the header */
+.vmu-proc-head-ops {
+  display: flex; align-items: center; gap: 10px;
+  min-height: 44px; box-sizing: border-box;
+  padding: 0 12px 0 16px;
+  background: rgba(var(--vmu-ov),0.025);
+  border-top: 1px solid rgba(var(--vmu-ov),0.06);
+}
+.vmu-proc-active {
+  display: flex; flex-wrap: nowrap; align-items: center; gap: 6px;
+  flex: 1 1 auto; min-width: 0;
+  overflow-x: auto; scrollbar-width: none;
+  transition: opacity .15s;
+}
+.vmu-proc-active::-webkit-scrollbar { display: none; }
+.vmu-proc-active > * { flex: none; }
+.vmu-proc-head:not(.is-on) .vmu-proc-active { opacity: .5; }
+.vmu-proc-active-empty { font-size: 12px; color: var(--vmu-text-dim); }
+.vmu-proc-chip {
+  display: inline-flex; align-items: center; height: 26px; box-sizing: border-box;
+  background: rgba(38,136,235,0.13);
+  border: 1px solid rgba(38,136,235,0.22);
+  border-radius: 8px;
+  font-size: 12px; font-weight: 500;
+  line-height: 1;
+}
+.vmu-proc-chip button {
+  font-family: inherit; font-size: inherit; font-weight: inherit; line-height: 1;
+  height: 100%; background: none; border: none; cursor: pointer;
+  color: #71aaeb;
+}
+html.vmu-theme-light .vmu-proc-chip button { color: #1f6fc6; }
+.vmu-proc-chip-name { padding: 0 4px 0 10px; }
+.vmu-proc-chip-name:hover { color: var(--vmu-text) !important; }
+.vmu-proc-chip-off { padding: 0 8px 0 3px; font-size: 15px !important; font-weight: 400 !important; opacity: .65; }
+.vmu-proc-chip-off:hover { opacity: 1; color: #e0645a !important; }
+.vmu-proc-clear {
+  flex: none;
+  font-family: inherit; font-size: 12px; font-weight: 500;
+  color: var(--vmu-text-muted); background: none;
+  border: none; border-radius: 7px; padding: 6px 9px; cursor: pointer;
+  transition: background .12s, color .12s;
+}
+.vmu-proc-clear:hover { color: #e0645a; background: rgba(224,100,90,0.1); }
+/* at the very end of the pane and stuck to the bottom edge: it can appear and
+   vanish without moving anything that is above it */
+.vmu-proc-problem {
+  position: sticky; bottom: 0; z-index: 3;
+  margin: 0; padding: 9px 14px;
+  font-size: 12px; line-height: 1.4;
+  color: #e88a82; background: var(--vmu-panel-bg);
+  box-shadow: inset 0 0 0 100px rgba(224,100,90,0.14), 0 -1px 0 rgba(224,100,90,0.4);
+  border-radius: 8px;
+}
+html.vmu-theme-light .vmu-proc-problem { color: #b23b30; }
+.vmu-proc-op { scroll-margin-top: 56px; }
+.vmu-proc-primary { background: #2688eb !important; color: #fff !important; }
+.vmu-proc-primary:hover { background: #3d97f0 !important; }
+.vmu-proc-primary:disabled { opacity: .5; cursor: default; }
+
+/* Sub-tabs: a segmented control in the same card style as the rest of the
+   window (rail-like active pill), on a strip of the window's own background
+   that sticks to the top while the cards scroll under it. */
+.vmu-proc-tabbar {
+  position: sticky; top: -14px; z-index: 2;
+  margin: -4px -20px 0; padding: 4px 20px 0;
+  background: var(--vmu-panel-bg-95);
+}
+/* 7 labels just fit the card width; a narrower window wraps instead of cutting */
+.vmu-proc-tabs {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 1px;
+  padding: 3px;
+  background: rgba(var(--vmu-ov),0.035);
+  border: 1px solid rgba(var(--vmu-ov),0.07);
+  border-radius: 11px;
+}
+.vmu-proc-tabs button {
+  position: relative;
+  flex: 1 1 auto;
+  font-family: inherit; font-size: 12.5px; font-weight: 500; white-space: nowrap;
+  color: var(--vmu-text-muted);
+  background: transparent; border: none; border-radius: 8px;
+  padding: 7px 5px; cursor: pointer;
+  transition: background .12s, color .12s;
+}
+.vmu-proc-tabs button:hover { color: var(--vmu-text-2); background: rgba(var(--vmu-ov),0.06); }
+.vmu-proc-tabs button.active { background: rgba(38,136,235,0.16); color: #4a9df0; }
+html.vmu-theme-light .vmu-proc-tabs button.active { color: #1f6fc6; }
+.vmu-proc-tabs button:focus-visible { outline: 2px solid #2688eb; outline-offset: -2px; }
+.vmu-proc-tabs-sep { flex: none; width: 1px; height: 16px; margin: 0 2px; background: rgba(var(--vmu-ov),0.1); }
+/* the count of enabled ops sits on the corner, so the labels keep their width */
+.vmu-proc-tab-count:empty { display: none; }
+.vmu-proc-tab-count {
+  position: absolute; top: -5px; right: -3px;
+  min-width: 15px; height: 15px; padding: 0 4px; box-sizing: border-box;
+  border-radius: 8px;
+  font-size: 10px; font-weight: 700; line-height: 15px; text-align: center;
+  color: #fff; background: #2688eb;
+  box-shadow: 0 0 0 2px var(--vmu-panel-bg-95);
+  pointer-events: none;
+}
+.vmu-proc-sub { display: flex; flex-direction: column; gap: 10px; min-height: var(--vmu-proc-sub-min, 0); }
+
+.vmu-proc-link {
+  font-family: inherit; font-size: 12px;
+  color: #4a9df0; background: none; border: none; padding: 0; cursor: pointer;
+}
+.vmu-proc-link:hover { text-decoration: underline; }
+html.vmu-theme-light .vmu-proc-link { color: #1f6fc6; }
+
+.vmu-proc-op { position: relative; scroll-margin-top: 56px; }
+.vmu-proc-op.is-on::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: #2688eb; }
+.vmu-proc-op.is-on { background: rgba(38,136,235,0.05); }
+.vmu-proc-op-foot { padding: 6px 16px 10px; }
+.vmu-proc-note { padding: 2px 16px 10px; font-size: 12px; color: var(--vmu-text-dim); }
+.vmu-proc-flash { animation: vmu-proc-flash 1.2s ease-out; }
+@keyframes vmu-proc-flash { 0%, 30% { background: rgba(38,136,235,0.22); } 100% { background: rgba(38,136,235,0.05); } }
+
+.vmu-proc input[type="number"] { box-sizing: content-box; width: 5ch; min-width: 3ch; padding: 3px 7px; border-radius: 6px; font-size: 12px; line-height: 1.3; text-align: right; font-variant-numeric: tabular-nums; -moz-appearance: textfield; appearance: textfield; }
+/* the native white spin arrows clash with the theme; ↑/↓ and the wheel still step the value */
+.vmu-proc input[type="number"]::-webkit-inner-spin-button,
+.vmu-proc input[type="number"]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+.vmu-proc input.vmu-proc-invalid { border-color: #e0645a; background: rgba(224,100,90,0.08); }
+.vmu-proc-range { font-variant-numeric: tabular-nums; }
+.vmu-proc-invalid-text { color: #e0645a; }
+.vmu-proc-invalid-text::after { content: ' — значение вне диапазона'; }
+.vmu-proc textarea.vmu-sx-input { width: 100%; resize: vertical; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+.vmu-proc .vmu-sel { min-width: 170px; }
+.vmu-proc-file { display: inline-flex; align-items: center; max-width: 260px; }
+.vmu-proc-file span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vmu-proc-file { display: inline-flex; align-items: center; max-width: 260px; }
+.vmu-proc-file span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.vmu-proc-meta-row .vmu-sx-ctl { flex: 0 1 390px; justify-content: flex-start; }
+.vmu-proc-meta-row .vmu-sel { flex: 0 0 150px; min-width: 150px; }
+.vmu-proc-meta-text { flex: 1 1 auto; min-width: 0; }
+.vmu-proc-meta-text:disabled { opacity: .4; }
+.vmu-proc-cover-pick.is-off { opacity: .4; pointer-events: none; }
+
+.vmu-proc-check { display: flex; flex-direction: column; gap: 10px; padding: 4px 16px 14px; }
+.vmu-proc-check-btns { display: flex; gap: 8px; }
+.vmu-proc-bar { height: 3px; }
+.vmu-proc-status { margin: 0; font-size: 12.5px; color: var(--vmu-text-2); }
+.vmu-proc-status:empty { display: none; }
+.vmu-proc-status.is-error { color: #e88a82; }
+html.vmu-theme-light .vmu-proc-status.is-error { color: #b23b30; }
+.vmu-proc-local-result { display: grid; gap: 8px; }
+.vmu-proc-local-result:empty { display: none; }
+.vmu-proc-player { display: grid; grid-template-columns: 52px 1fr; align-items: center; gap: 8px; font-size: 12px; color: var(--vmu-text-dim); }
+.vmu-proc-player audio { width: 100%; height: 36px; }
+.vmu-proc-local-result > button { justify-self: start; }
+
+/* Parameters are always visible, like in the desktop window; only the
+   switch of the card says whether the step runs. */
+.vmu-proc-op-head .vmu-sx-label { font-weight: 500; }
+.vmu-proc-multi { display: inline-flex; align-items: center; gap: 6px; border-radius: 8px; }
+.vmu-proc-multi input[type="number"] { width: 4ch; }
+.vmu-proc-part { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--vmu-text-dim); }
+.vmu-proc-multi.vmu-proc-invalid input[type="number"] { border-color: #e0645a; background: rgba(224,100,90,0.08); }
+.vmu-proc-presets, .vmu-proc-sj-presets { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.vmu-proc-sj-presets { padding: 8px 16px 6px; font-size: 12px; color: var(--vmu-text-dim); }
+.vmu-proc-mini { padding: 3px 10px !important; font-size: 12px !important; }
+.vmu-proc-sjc { padding: 0 0 8px; border-top: 1px dashed rgba(var(--vmu-ov),0.12); }
+.vmu-proc-sj-head, .vmu-proc-sjrow { display: grid; grid-template-columns: repeat(3, 1fr) 28px; gap: 8px; padding: 0 16px; align-items: center; }
+.vmu-proc-sj-head { margin-top: 4px; font-size: 11.5px; color: var(--vmu-text-dim); text-align: center; }
+.vmu-proc-sjrow { margin-top: 4px; }
+.vmu-proc-sjrow input[type="number"] { width: 100%; box-sizing: border-box; min-width: 0; }
+.vmu-proc-sjdel {
+  width: 28px; height: 28px; padding: 0; font-size: 12px; line-height: 1; cursor: pointer;
+  color: var(--vmu-text-dim); background: none; border: 1px solid rgba(var(--vmu-ov),0.12); border-radius: 7px;
+}
+.vmu-proc-sjdel:hover { color: #e0645a; border-color: #e0645a; }
+.vmu-proc-sj-add { margin: 8px 16px 0; }
+.vmu-proc-sj-err { margin: 6px 16px 0; color: #e0645a; }
+.vmu-proc-sj-err:empty { display: none; }
+.vmu-proc-vol { display: flex; align-items: center; gap: 10px; }
+.vmu-proc-vol .vmu-slider { width: 170px; }
+.vmu-proc-vol .vmu-slider-value { min-width: 42px; text-align: right; }
+/* chrome of the pane is not text: no word gets selected by a quick second click */
+.vmu-proc :where(.vmu-sx-row, .vmu-sx-card-title, .vmu-proc-tabs, .vmu-proc-chip, .vmu-proc-head, .vmu-proc-sj-head, .vmu-proc-note, button, label) {
+  -webkit-user-select: none; user-select: none;
+}
+.vmu-proc :where(input[type="text"], input[type="number"], textarea) { -webkit-user-select: text; user-select: text; }
+
+/* global settings search: show everything that can hold a match */
+.vmu-sx-searching .vmu-proc-tabbar,
+.vmu-sx-searching .vmu-proc-head { display: none !important; }
+.vmu-sx-searching .vmu-proc-sub { display: flex !important; min-height: 0; }
+
+/* ── Audio proc error actions in tracker ─────────────────────────────────────── */
+.vmu-proc-error-actions {
+  display: flex;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.vmu-proc-action-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 26px; height: 26px; padding: 0;
+  border: 0; border-radius: 6px;
+  background: transparent;
+  color: var(--vmu-text-hint);
+  cursor: pointer;
+  transition: background .12s, color .12s;
+}
+.vmu-proc-action-btn:hover { background: rgba(var(--vmu-ov),0.12); color: var(--vmu-text); }
+.vmu-proc-action-btn[data-action="original"]:hover { color: #2688eb; background: rgba(38,136,235,0.12); }
+.vmu-item[data-state="proc_error"] .vmu-sz { color: #e64646; }
 
 /* ── Playlists catalog page: "TITLE - link" collector ─────────────────────── */
 .vmu-plcollect-row { display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 12px 12px; }
@@ -3714,7 +4042,7 @@ html.vmu-theme-light .vmu-notice { border: 1px solid rgba(0,0,0,0.1); }
 }
 .vmu-sel-search:focus { outline: none; border-color: #2688eb; }
 .vmu-sel-search::placeholder { color: var(--vmu-text-faint-2); }
-.vmu-sel-items { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+.vmu-sel-items { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .vmu-sel-items::-webkit-scrollbar { width: 4px; }
 .vmu-sel-items::-webkit-scrollbar-thumb { background: rgba(var(--vmu-ov),0.14); border-radius: 2px; }
 .vmu-sel-item {
@@ -3746,7 +4074,6 @@ html.vmu-theme-light .vmu-sel-search { background: #f0f1f3; border-color: rgba(0
 
 /* ── Playlist order panel (content.js openPlaylistOrderPanel) ───────────────
    Cover tiles in a grid (like the catalog's own playlist cards), not rows. */
-#vmu-plorder-btn svg { display: block; color: var(--vmu-text-hint); }
 .vmu-plorder-panel { width: 780px; max-width: calc(100vw - 48px); }
 .vmu-plo-list {
   max-height: min(560px, calc(100vh - 290px));
@@ -3953,7 +4280,6 @@ html.vmu-theme-light .vmu-sel-search { background: #f0f1f3; border-color: rgba(0
 .vmu-sx-nav-item.active { background: rgba(38,136,235,0.16); color: #4a9df0; }
 html.vmu-theme-light .vmu-sx-nav-item.active { color: #1f6fc6; }
 .vmu-sx-nav-ico { display: inline-flex; flex-shrink: 0; }
-.vmu-sx-nav-foot { margin-top: auto; padding: 10px 10px 2px; font-size: 11px; color: var(--vmu-text-dim); line-height: 1.35; }
 
 /* main column */
 .vmu-sx-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
@@ -3990,7 +4316,8 @@ html.vmu-theme-light .vmu-sx-nav-item.active { color: #1f6fc6; }
 .vmu-sx-search input::placeholder { color: var(--vmu-text-dim); }
 .vmu-sx-search input:focus { border-color: #2688eb; background: rgba(var(--vmu-ov),0.04); }
 
-.vmu-sx-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 14px 20px 22px; }
+/* the gutter is kept even when a pane is short, so the width never changes */
+.vmu-sx-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 14px 20px 22px; scrollbar-gutter: stable; }
 .vmu-sx-scroll::-webkit-scrollbar { width: 6px; }
 .vmu-sx-scroll::-webkit-scrollbar-thumb { background: rgba(var(--vmu-ov),0.14); border-radius: 3px; }
 .vmu-sx-pane { display: flex; flex-direction: column; gap: 12px; }
@@ -4150,13 +4477,11 @@ html.vmu-theme-light .vmu-sx-worker-form .vmu-sx-status { color: var(--vmu-text-
 .vmu-sx-group-body > .vmu-sx-row:first-child { border-top: none; }
 .vmu-sx-group-body .vmu-slim-sj-presets, .vmu-sx-group-body .vmu-slim-sj-table-hdr, .vmu-sx-group-body .vmu-slim-sj-row { margin-left: 16px; margin-right: 16px; }
 .vmu-sx-group-body #vmu-slim-sj-add-row { margin: 6px 16px 12px; width: calc(100% - 32px); box-sizing: border-box; }
-.vmu-sx-group-body .vmu-fx-dd { min-width: 150px; }
-.vmu-sx-ctl .vmu-fx-dd-btn { padding: 7px 10px; font-size: 12.5px; border-radius: 8px; }
 
 /* narrow window: the rail keeps only its icons */
 @media (max-width: 880px) {
   .vmu-sx-nav { flex-basis: 54px; padding: 12px 6px; }
-  .vmu-sx-nav-txt, .vmu-sx-nav-foot { display: none; }
+  .vmu-sx-nav-txt { display: none; }
   .vmu-sx-nav-item { justify-content: center; padding: 10px 0; }
   .vmu-sx-search { flex-basis: 150px; }
 }
@@ -4253,3 +4578,45 @@ html.vmu-theme-light .vmu-sx-worker-form .vmu-sx-status { color: var(--vmu-text-
 .vmu-bulkalb-runrow[data-stage="done"] .vmu-plmake-found { color: var(--vmu-text-dim); }
 .vmu-bulkalb-runrow[data-stage="failed"] .vmu-plmake-file { color: #e64646; }
 .vmu-bulkalb-panel.vmu-plmake-busy .vmu-bulkalb-tree { opacity: 0.6; pointer-events: none; }
+
+/* ── Side panel: mode switch + the extension's catalog actions ─────────────
+   Fixed beside the music column (placeVmuDock sets left/top), held under the
+   top bar while the page scrolls. Background follows the column's own card. */
+.vmu-dock {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--vmu-dock-bg, var(--vmu-panel-bg));
+  box-shadow: inset 0 0 0 1px var(--vmu-pin-border, rgba(var(--vmu-ov),0.08));
+}
+.vmu-dock[hidden] { display: none; }
+.vmu-dock-modes, .vmu-dock-actions { display: flex; flex-direction: column; gap: 2px; }
+.vmu-dock-modes { padding: 2px; border-radius: 10px; background: rgba(var(--vmu-ov),0.05); }
+.vmu-dock-sep { width: 20px; height: 1px; margin: 5px 0; background: rgba(var(--vmu-ov),0.1); }
+.vmu-dock:has(.vmu-dock-actions:empty) .vmu-dock-sep { display: none; }
+.vmu-dock-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--vmu-text-hint);
+  cursor: pointer;
+  transition: background .12s, color .12s;
+}
+.vmu-dock-btn svg { display: block; width: 20px; height: 20px; }
+.vmu-dock-btn:hover { background: rgba(var(--vmu-ov),0.08); color: var(--vmu-text); }
+.vmu-dock-btn:focus-visible { outline: 2px solid #2688eb; outline-offset: -2px; }
+.vmu-dock-btn.active { background: rgba(38,136,235,0.18); color: #4a9df0; }
+html.vmu-theme-light .vmu-dock-btn.active { color: #2688eb; }

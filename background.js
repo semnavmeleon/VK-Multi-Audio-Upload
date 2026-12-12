@@ -1,7 +1,7 @@
 // Service worker — handles chrome.downloads calls for playlist download feature,
 // and resolving SoundCloud and Deezer links to downloadable audio URLs.
 
-importScripts('worker-api.js');
+importScripts('worker-api.js', 'audio-processing/background-relay.js');
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'VKD_DOWNLOAD') {
@@ -16,7 +16,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return false;
     }
 
-    console.log('[vmu] downloading:', url.substring(0, 100));
 
     chrome.downloads.download(
       {
@@ -35,6 +34,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
     );
     return true; // keep message channel open for async callback
+  }
+
+  // «Показать в папке» in the single-track download panel
+  if (msg.type === 'VKD_SHOW_DOWNLOAD') {
+    try {
+      chrome.downloads.show(msg.id);
+      sendResponse({ ok: true });
+    } catch (err) {
+      sendResponse({ ok: false, error: err?.message || String(err) });
+    }
+    return false;
   }
 
   if (msg.type === 'VKD_SC_RESOLVE') {
@@ -107,6 +117,7 @@ chrome.runtime.onConnect.addListener(port => {
 
   let worker;
   let tabId;
+  let returnTo;
   let started = false;
   let closed = false;
   let debuggerAttached = false;
@@ -114,7 +125,7 @@ chrome.runtime.onConnect.addListener(port => {
     closed = true;
     try { worker?.disconnect(); } catch {}
     if (tabId != null) {
-      void chrome.tabs.remove(tabId).catch(() => {});
+      void closeScanTab(tabId, returnTo);
       tabId = null;
     }
   };
@@ -144,10 +155,13 @@ chrome.runtime.onConnect.addListener(port => {
     }
     const accessHash = job.kind === 'playlist' && /^[\w-]+$/.test(job.accessHash || '') ? '_' + job.accessHash : '';
     try {
+      if (job.kind === 'catalog' && job.activate === true) {
+        returnTo = (await chrome.tabs.query({ active: true, windowId: parent.windowId }))[0]?.id;
+      }
       const tab = await chrome.tabs.create({
         url: page.origin + paths[job.kind] + accessHash + '#vmu-dom-scan',
         windowId: parent.windowId,
-        active: job.kind === 'library' && job.activate === true,
+        active: job.kind !== 'playlist' && job.activate === true,
         openerTabId: parent.id,
       });
       tabId = tab.id;
@@ -197,6 +211,16 @@ chrome.runtime.onConnect.addListener(port => {
     }
   });
 });
+
+// Если читающую вкладку выводили на экран, вернуть ту, что была открыта до неё.
+// Если пользователь за это время сам ушёл на другую, не трогаем.
+async function closeScanTab(tabId, returnTo) {
+  if (returnTo != null) {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (tab?.active) await chrome.tabs.update(returnTo, { active: true }).catch(() => {});
+  }
+  await chrome.tabs.remove(tabId).catch(() => {});
+}
 
 // One broker connection per background VK tab. The catalog tab runs its own queue.
 const puerritoWorkers = new Map();

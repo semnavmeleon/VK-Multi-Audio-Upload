@@ -38,28 +38,68 @@
     return response.json();
   }
 
-  async function execute(command, { profile, token }) {
+  function tabError(error) {
+    const message = error?.message || String(error);
+    if (/Receiving end does not exist/i.test(message)) {
+      return new Error('Вкладка ВК не отвечает. Обнови её (F5) и повтори команду.');
+    }
+    if (/message (?:port|channel) closed/i.test(message)) {
+      return new Error('Вкладка перезагрузилась или закрылась во время команды. Проверь результат на странице.');
+    }
+    return error;
+  }
+
+  // Пока вкладка работает, спрашивает мост, не отменили ли команду. Без этого
+  // зависшая вкладка останавливала всю очередь даже после abandon.
+  function watchAbandon(connection, id) {
+    let timer;
+    let stopped = false;
+    const abandoned = new Promise((_, reject) => {
+      const beat = async () => {
+        // Вызов API расширения не даёт сервис-воркеру уснуть, пока вкладка работает дольше 30 секунд.
+        void chrome.runtime.getPlatformInfo().catch(() => {});
+        try {
+          const reply = await local(connection, '/extension/beat', { id });
+          if (reply.abandoned) return reject(new Error('Команду отменили через abandon.'));
+        } catch {}
+        if (!stopped) timer = setTimeout(beat, 5000);
+      };
+      timer = setTimeout(beat, 5000);
+    });
+    return { abandoned, stop() { stopped = true; clearTimeout(timer); } };
+  }
+
+  async function execute(command, connection) {
+    const { profile, token } = connection;
     const tabs = (await chrome.tabs.query({ url: ['https://vk.ru/*', 'https://vk.com/*'] }))
       .filter(tab => isMusicPage(tab.url));
     if (command.action === 'tab.list') {
-      return tabs.map(tab => ({ id: tab.id, title: tab.title, url: tab.url }));
+      return tabs.map(tab => ({
+        id: tab.id, title: tab.title, url: tab.url, active: !!tab.active, discarded: !!tab.discarded,
+      }));
     }
     const tabId = command.args?.tabId;
-    const tab = tabId == null && tabs.length === 1 ? tabs[0] : tabs.find(item => item.id === tabId);
-    if (!tab) throw new Error('Укажи tabId музыкальной вкладки ВК из tab.list.');
-    // Загрузка и создание плейлиста могут дольше 30 секунд ждать ответа вкладки.
-    const keepAlive = setInterval(() => {
-      void chrome.runtime.getPlatformInfo().catch(() => {});
-    }, 20000);
+    const live = tabs.filter(tab => !tab.discarded);
+    const tab = tabId == null ? (live.length === 1 ? live[0] : null) : tabs.find(item => item.id === tabId);
+    if (!tab) {
+      throw new Error(!tabs.length ? 'Нет открытой вкладки музыки ВК.'
+        : tabId != null ? 'Вкладка с таким tabId не найдена. Запроси tab.list.'
+          : live.length ? 'Открыто несколько вкладок музыки ВК. Укажи tabId из tab.list.'
+            : 'Chrome выгрузил вкладку ВК из памяти. Открой её.');
+    }
+    const watch = watchAbandon(connection, command.id);
     try {
-      const answer = await chrome.tabs.sendMessage(tab.id, {
-        type: 'VMU_WORKER_API', action: command.action, args: command.args || {},
-        fileToken: token, profile, commandId: command.id,
-      });
+      const answer = await Promise.race([
+        chrome.tabs.sendMessage(tab.id, {
+          type: 'VMU_WORKER_API', action: command.action, args: command.args || {},
+          fileToken: token, profile, commandId: command.id,
+        }).catch(error => { throw tabError(error); }),
+        watch.abandoned,
+      ]);
       if (!answer?.ok) throw new Error(answer?.error || 'Расширение не вернуло результат.');
       return answer.value;
     } finally {
-      clearInterval(keepAlive);
+      watch.stop();
     }
   }
 
@@ -85,6 +125,16 @@
     await chrome.storage.session.remove(pendingKey);
   }
 
+  function describeError(error) {
+    if (error.status === 401) return 'ключ не совпадает с ключом моста.';
+    if (error.status) return error.message;
+    // fetch бросает TypeError, когда порт никто не слушает.
+    if (error.name === 'TypeError' || error.name === 'TimeoutError') {
+      return 'мост на 127.0.0.1:8765 не запущен.';
+    }
+    return error.message;
+  }
+
   async function setStatus(profile, message) {
     if (lastStatus?.profile === profile && lastStatus?.message === message) return;
     const status = { profile, message };
@@ -108,7 +158,7 @@
       try {
         const { [pendingKey]: pending } = await chrome.storage.session.get(pendingKey);
         if (pending) await reportResult(connection, pendingKey, pending);
-        const { command } = await local(connection, '/extension/next', {});
+        const { command, blockedBy } = await local(connection, '/extension/next', {});
         if (command) {
           let result = await executeForResult(command, connection);
           try {
@@ -119,10 +169,12 @@
           }
           await reportResult(connection, pendingKey, result);
         }
-        await setStatus(connection.profile, 'API подключён.');
+        await setStatus(connection.profile, blockedBy
+          ? `Очередь стоит: команда ${blockedBy.slice(0, 8)} прервана. Проверь страницу и отмени её (abandon).`
+          : 'API подключён.');
         if (command) continue;
       } catch (error) {
-        await setStatus(connection.profile, 'Связь с воркером недоступна · ' + error.message);
+        await setStatus(connection.profile, 'Связь с воркером недоступна · ' + describeError(error));
         delay = 5000;
       }
       await new Promise(resolve => setTimeout(resolve, delay));
