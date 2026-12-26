@@ -82,7 +82,9 @@
       } else if (evt === 'drop') {
         dndCounter = 0;
         dz?.classList.remove('vmu-over');
-        window.dispatchEvent(new CustomEvent('vmu-files-dropped', { detail: { files: [...e.dataTransfer.files] } }));
+        // folders come only as entries, readable only during the event itself
+        const entries = [...e.dataTransfer.items].map(item => item.webkitGetAsEntry?.()).filter(Boolean);
+        window.dispatchEvent(new CustomEvent('vmu-files-dropped', { detail: { files: [...e.dataTransfer.files], entries } }));
       }
     }, true);
   }

@@ -17,13 +17,10 @@
     "https://*.soundcloud.com/*",
     "https://snd.sc/*",
     "https://*.sndcdn.com/*",
-    "https://api.deezer.com/*",
-    "https://link.deezer.com/*",
-    "https://deezer.com/*",
-    "https://www.deezer.com/*",
     "https://*.genius.com/*",
     "https://*.userapi.com/*",
-    "https://*.vkuserphoto.ru/*"
+    "https://*.vkuserphoto.ru/*",
+    "https://reuploadunder.ru/*"
   ],
   "action": {
     "default_title": "VK Multi Audio Upload"

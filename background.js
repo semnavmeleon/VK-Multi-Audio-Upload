@@ -1,7 +1,7 @@
 // Service worker — handles chrome.downloads calls for playlist download feature,
-// and resolving SoundCloud and Deezer links to downloadable audio URLs.
+// and resolving SoundCloud links to downloadable audio URLs.
 
-importScripts('worker-api.js', 'audio-processing/background-relay.js');
+importScripts('worker-api.js', 'audio-processing/background-relay.js', 'upload-journal-bg.js');
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'VKD_DOWNLOAD') {
@@ -54,10 +54,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
-  if (msg.type === 'VKD_DEEZER_RESOLVE') {
-    resolveDeezer(msg.url)
-      .then(sendResponse)
-      .catch(err => sendResponse({ ok: false, error: err.message }));
+  // «Пост»: the community's wall, where the window of a new post gets filled
+  if (msg.type === 'VMU_OPEN_WALL') {
+    const from = sender.tab, site = from?.url && new URL(from.url).origin;
+    if (!/^-\d+$/.test(msg.ownerId) || !/^https:\/\/vk\.(ru|com)$/.test(site || '')) { sendResponse({ ok: false, error: 'Не удалось открыть стену' }); return; }
+    chrome.tabs.create({ url: `${site}/wall${msg.ownerId}`, windowId: from.windowId, index: from.index + 1, openerTabId: from.id })
+      .then(() => sendResponse({ ok: true }), err => sendResponse({ ok: false, error: err.message }));
     return true;
   }
 
@@ -71,6 +73,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'VKD_GENIUS_TRACKS') {
     geniusAlbumTracks(msg.albumId, msg.albumUrl, sender.tab?.windowId)
       .then(sendResponse)
+      .catch(err => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (msg.type === 'VKD_GENIUS_ARTIST') {
+    geniusArtist(msg.artist, msg.albums || [], sender.tab?.windowId)
+      .then(artists => sendResponse({ ok: true, artists }))
+      .catch(err => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (msg.type === 'VKD_GENIUS_ALBUMS') {
+    geniusAlbums(msg.ids, sender.tab?.windowId)
+      .then(albums => sendResponse({ ok: true, albums }))
       .catch(err => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
   }
@@ -140,7 +156,10 @@ chrome.runtime.onConnect.addListener(port => {
     started = true;
     const owner = String(job.ownerId || '');
     const pageOwner = page.pathname.match(/^\/audios(-?\d+)\/?$/)?.[1];
-    if (!/^-?\d+$/.test(owner) || (pageOwner ? owner !== pageOwner : !/^\/audios?\/?$/.test(page.pathname))) {
+    // the selection window also reads from a community's playlist grid
+    // (/music/catalog/…) or a playlist page, where the owner comes from the job
+    const musicPage = /^\/music\/(?:catalog|playlist)\//.test(page.pathname);
+    if (!/^-?\d+$/.test(owner) || (pageOwner ? owner !== pageOwner : !musicPage && !/^\/audios?\/?$/.test(page.pathname))) {
       done({ ok: false, error: 'Откройте музыку нужного сообщества.' });
       return;
     }
@@ -496,82 +515,6 @@ async function resolveSoundCloud(rawUrl) {
   return { ok: true, tracks, failedCount: failed.length };
 }
 
-// ─── Deezer previews ──────────────────────────────────────────────────────
-const DEEZER_API = 'https://api.deezer.com';
-
-async function resolveDeezer(rawUrl) {
-  let url = URL.parse(rawUrl);
-  if (!url || !['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.port) {
-    throw new Error('Вставьте ссылку на трек, альбом или плейлист Deezer');
-  }
-  if (url.hostname === 'link.deezer.com' && /^\/s\/[a-z\d]+\/?$/i.test(url.pathname)) {
-    const response = await fetch(`https://link.deezer.com${url.pathname}`, {
-      credentials: 'omit',
-      signal: AbortSignal.timeout(10000),
-    });
-    response.body?.cancel().catch(() => {});
-    url = URL.parse(response.url);
-  }
-  const validHost = url && ['https:', 'http:'].includes(url.protocol)
-    && ['deezer.com', 'www.deezer.com'].includes(url.hostname) && !url.port;
-  const match = validHost && url.pathname.match(/^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(track|album|playlist)\/(\d+)\/?$/i);
-  if (!match) throw new Error('Не удалось распознать ссылку на трек, альбом или плейлист Deezer');
-
-  const [, rawKind, id] = match;
-  const kind = rawKind.toLowerCase();
-  const path = `/${kind}/${id}`;
-  const item = await fetchDeezerJson(DEEZER_API + path);
-  const isTrack = kind === 'track';
-  const rawTracks = isTrack ? [item] : [];
-  if (!isTrack) {
-    const tracksPath = path + '/tracks';
-    const visited = new Set();
-    let pageUrl = new URL(DEEZER_API + tracksPath + '?limit=100');
-    while (pageUrl) {
-      if (pageUrl.origin !== DEEZER_API || pageUrl.pathname !== tracksPath
-        || pageUrl.username || pageUrl.password || visited.has(pageUrl.href)) {
-        throw new Error('Deezer вернул некорректную ссылку на следующую страницу');
-      }
-      visited.add(pageUrl.href);
-      const page = await fetchDeezerJson(pageUrl);
-      if (!Array.isArray(page.data)) throw new Error('Deezer не вернул список треков');
-      rawTracks.push(...page.data);
-      pageUrl = page.next ? new URL(page.next, DEEZER_API) : null;
-    }
-  }
-
-  const width = Math.max(2, String(rawTracks.length).length);
-  const tracks = rawTracks.flatMap((track, index) => {
-    const preview = track?.preview && URL.parse(track.preview);
-    if (!preview || preview.protocol !== 'https:' || !preview.hostname.endsWith('.dzcdn.net')
-      || preview.port || preview.username || preview.password) return [];
-    const artist = track.artist?.name || 'Unknown';
-    const title = track.title || 'Untitled';
-    const number = isTrack ? '' : `${String(index + 1).padStart(width, '0')}. `;
-    const name = scSanitize(`${artist} - ${title}`.replace(/[\x00-\x1f]/g, ' '));
-    return [{ artist, title, filename: `${number}${name} (preview).mp3`, url: preview.href }];
-  });
-  if (!rawTracks.length) throw new Error('В Deezer нет треков по этой ссылке');
-  if (!tracks.length) throw new Error('Для этих треков Deezer не предоставил превью');
-
-  const label = kind === 'album' ? 'Альбом' : 'Плейлист';
-  const title = scSanitize((item.title || label).replace(/[\x00-\x1f]/g, ' ')).slice(0, 100);
-  const folder = isTrack ? 'Deezer' : `Deezer/${label} - ${title} (${id})`;
-  return { ok: true, tracks, folder, failedCount: rawTracks.length - tracks.length };
-}
-
-async function fetchDeezerJson(url) {
-  const response = await fetch(url, {
-    credentials: 'omit',
-    redirect: 'error',
-    signal: AbortSignal.timeout(10000),
-  });
-  if (!response.ok) throw new Error(`Deezer вернул ошибку HTTP ${response.status}`);
-  const data = await response.json();
-  if (data.error) throw new Error(`Deezer: ${data.error.message || 'объект недоступен'}`);
-  return data;
-}
-
 // ─── Genius (playlist "sort as Genius tracklist" source) ────────────────────
 // Genius's own site talks to its unofficial genius.com/api/* endpoints
 // (distinct from the documented, API-key-gated api.genius.com) — same calls
@@ -788,6 +731,12 @@ async function geniusAlbumTracks(albumId, albumUrl, originalWindowId) {
       try {
         let id = knownId;
         if (!id) id = window.__PRELOADED_STATE__?.islands?.album?.id;
+        // Genius moves the id around in that state; its analytics block on the
+        // same page has kept naming the album as album_id / albumId.
+        for (const script of id ? [] : document.scripts) {
+          id = script.textContent.match(/\\?"album(?:_id|Id)\\?":\s*(\d+)/)?.[1];
+          if (id) break;
+        }
         if (!id) return { ok: false, error: 'не нашёл id альбома на странице' };
         const out = [];
         let nextPage = 1, guard = 0;
@@ -811,6 +760,72 @@ async function geniusAlbumTracks(albumId, albumUrl, originalWindowId) {
     return { ok: false, error: err?.message || String(err) };
   }
 }
+
+// Everyone on Genius who goes by this name, each with all of the albums.
+// `albums`: a few names of the artist's own, for when the search by name fails:
+// «Guf» is «Гуф (Guf)» there, and only his albums lead to him.
+const geniusArtist = (artist, albums, originalWindowId) => runInGeniusPage('https://genius.com/', async (artist, titles) => {
+  const read = async path => {
+    const res = await fetch('/api' + path, { credentials: 'same-origin' });
+    if (!res.ok) throw new Error('Genius API вернул ' + res.status);
+    return (await res.json()).response || {};
+  };
+  const key = text => String(text || '').toLowerCase().replace(/ё/g, 'е').replace(/\$/g, 's').replace(/[^\p{L}\p{N}]+/gu, '');
+  const names = text => [text.replace(/\s*\([^()]*\)\s*/g, ' '), ...[...text.matchAll(/\(([^()]*)\)/g)].map(m => m[1])].map(key).filter(Boolean);
+  const hits = found => (found.sections?.[0]?.hits || []).map(h => h.result).filter(r => r?.id);
+  try {
+    const want = key(artist), found = new Map();
+    for (const a of hits(await read('/search/artist?q=' + encodeURIComponent(artist)))) if (names(a.name).includes(want)) found.set(a.id, a.name);
+    for (const title of titles) {
+      if (found.size) break;
+      for (const album of hits(await read('/search/album?q=' + encodeURIComponent(title + ' ' + artist)))) {
+        if (!names(album.name).includes(key(title))) continue;
+        for (const a of album.primary_artists || [album.artist]) if (a && names(a.name).some(n => n.startsWith(want))) found.set(a.id, a.name);
+      }
+    }
+    if (!found.size) return { ok: false, error: 'На Genius такого артиста нет' };
+    const out = [];
+    for (const [id, name] of [...found].slice(0, 4)) {
+      const all = [];
+      for (let page = 1; page && all.length < 1000;) {
+        const part = await read(`/artists/${id}/albums?page=${page}&per_page=50`);
+        for (const a of part.albums || []) {
+          const at = a.release_date_components || {};
+          all.push({ id: a.id, name: String(a.name || '').trim(), type: a.album_type || 'album', year: at.year || 0, month: at.month || 0, day: at.day || 0, url: a.url, cover: a.cover_art_thumbnail_url || '' });
+        }
+        page = part.next_page;
+      }
+      out.push({ id, name, albums: all });
+    }
+    return { ok: true, data: out };
+  } catch (e) {
+    return { ok: false, error: e?.message || String(e) };
+  }
+}, [artist, albums], originalWindowId);
+
+// The titles of several albums: id -> [title], in their order.
+const geniusAlbums = (ids, originalWindowId) => runInGeniusPage('https://genius.com/', async ids => {
+  const out = {};
+  let next = 0;
+  try {
+    await Promise.all([0, 1, 2].map(async () => {
+      while (next < ids.length) {
+        const id = ids[next++], tracks = [];
+        for (let page = 1; page && tracks.length < 500;) {
+          const res = await fetch(`/api/albums/${id}/tracks?page=${page}&per_page=50`, { credentials: 'same-origin' });
+          if (!res.ok) throw new Error('Genius API вернул ' + res.status);
+          const part = (await res.json()).response || {};
+          tracks.push(...part.tracks || []);
+          page = part.next_page;
+        }
+        out[id] = tracks.sort((a, b) => (a.number || 0) - (b.number || 0)).map(t => String(t.song?.title || '').trim()).filter(Boolean);
+      }
+    }));
+    return { ok: true, data: out };
+  } catch (e) {
+    return { ok: false, error: e?.message || String(e) };
+  }
+}, [ids], originalWindowId);
 
 // Fetches an image cross-origin and hands it back to content.js as a data:
 // URL — used by the cover-text-overlay editor to load a Genius cover onto a
