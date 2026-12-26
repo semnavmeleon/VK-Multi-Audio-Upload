@@ -279,8 +279,12 @@ async function render({ steps, metadata, settings }) {
     if (filters.length) args.push('-af', filters.join(','));
   }
   if (coverIndex !== undefined) args.push('-map', `${coverIndex}:v:0`, '-c:v', 'mjpeg', '-q:v', '2', '-disposition:v', 'attached_pic');
-  args.push('-map_metadata', settings.preserve_metadata === false ? '-1' : String(sourceIndex));
-  const tags = Object.fromEntries(Object.entries(original.format.tags || {}).map(([key, value]) => [key.toLowerCase(), value]));
+  // OGG and Opus keep the tags on the audio stream, not on the file
+  const named = tags => Object.keys(tags || {}).some(key => /^(?:title|artist|album)$/i.test(key));
+  const streamTags = original.streams.find(stream => stream.codec_type === 'audio')?.tags;
+  const fromStream = !named(original.format.tags) && named(streamTags);
+  args.push('-map_metadata', settings.preserve_metadata === false ? '-1' : String(sourceIndex) + (fromStream ? ':s:a:0' : ''));
+  const tags = Object.fromEntries(Object.entries((fromStream ? streamTags : original.format.tags) || {}).map(([key, value]) => [key.toLowerCase(), value]));
   for (const key of ['title', 'artist', 'album', 'year', 'genre', 'track', 'disc', 'comment']) {
     const name = key === 'year' ? 'date' : key;
     if (Object.hasOwn(metadata, key)) {
@@ -288,6 +292,9 @@ async function render({ steps, metadata, settings }) {
       args.push('-metadata', `${name}=${before}${metadata[key]}`);
     } else if (key === 'title' && settings.rename_files) {
       args.push('-metadata', `title=${AudioFilters.choose(['Track', 'Audio', 'Recording', 'Music'])} ${Math.floor(Math.random() * 999 + 1)}`);
+    } else if (key === 'artist' && settings.preserve_metadata !== false && /;\S/.test(tags.artist) && !paths.source.endsWith('.mp3')) {
+      // FFmpeg glues several artist comments of FLAC and OGG with a bare «;»
+      args.push('-metadata', 'artist=' + tags.artist.replace(/;(?=\S)/g, ', '));
     }
   }
   if (activeSteps.fake_metadata) {
